@@ -24,6 +24,7 @@ from factory.views import (
     MaterialProviderQuotationViewSet,
     MaterialProviderViewSet,
     MaterialRequirementPlanViewSet,
+    MaterialShortageListViewSet,
     MaterialViewSet,
     MiscTransactionRecordViewSet,
     NutritionSnapshotViewSet,
@@ -84,6 +85,9 @@ router.register(
 )
 router.register(
     r"purchase_invoices", PurchaseInvoiceViewSet, basename="purchase-invoices"
+)
+router.register(
+    r"shortage_lists", MaterialShortageListViewSet, basename="shortage-lists"
 )
 urlpatterns = [
     path("admin/", admin.site.urls),

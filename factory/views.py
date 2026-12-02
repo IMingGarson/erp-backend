@@ -48,6 +48,8 @@ from .models import (
     MaterialProviderQuotation,
     MaterialRequirementPlan,
     MaterialRequirementPlanLog,
+    MaterialShortageItem,
+    MaterialShortageList,
     MiscTransactionRecord,
     MiscTransactionRecordLog,
     NutritionSnapshot,
@@ -85,6 +87,7 @@ from .serializers import (
     MaterialProviderSerializer,
     MaterialRequirementPlanSerializer,
     MaterialSerializer,
+    MaterialShortageListSerializer,
     MiscTransactionRecordSerializer,
     NutritionSnapshotSerializer,
     PackageOrderSerializer,
@@ -651,7 +654,6 @@ class ProductionOrderViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
             )
 
         except Exception as e:
-            transaction.set_rollback(True)
             return Response(
                 {"error": f"系統發生未預期錯誤，已自動還原庫存 ({e!s})"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -869,7 +871,6 @@ class MaterialRequirementPlanViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
         user = self.get_valid_user()
         mrp_id = request.data.get("mrp_id")
 
-        # 🌟 直接從 Frontend payload 接收精確的包裝、規格與報價單資訊
         outer_pack_id = request.data.get("outer_pack_id")
         inner_pack_id = request.data.get("inner_pack_id")
         spec = request.data.get("spec", "")
@@ -879,19 +880,15 @@ class MaterialRequirementPlanViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
         is_in_house = bool(request.data.get("is_in_house", False))
 
         if not mrp_id:
-            return Response({"error": "Invalid ID"})
+            raise ValidationError("無效的 MRP 單據 ID")
 
-        # 1. 撈出母單
         try:
             parent_mrp = self.get_queryset().get(
                 id=mrp_id, status=MaterialRequirementPlan.STATUS_CHOICES[0][0]
             )
         except MaterialRequirementPlan.DoesNotExist:
-            return Response(
-                {"error": "找不到此 MRP 母單"}, status=status.HTTP_404_NOT_FOUND
-            )
+            raise ValidationError("找不到此 MRP 母單")
 
-        # 2. 遞迴撈出對應的所有層級子單
         children_mrps = []
         current_parent_ids = [parent_mrp.mrp_id]
 
@@ -910,35 +907,85 @@ class MaterialRequirementPlanViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
 
         all_mrps = [parent_mrp] + children_mrps
 
-        # 3. 檢查並真實扣除庫存
+        # 1. 嚴格驗證批號選擇與 remaining_qty 是否足夠（若缺料或未選批號，直接擋下且不建立 ProductionOrder）
+        deduction_plan = []
         for mrp in all_mrps:
-            for material_item in mrp.batch_inventory_info:
-                for batch in material_item.get("batches", []):
-                    used_str = batch.get("used", "")
-                    if not used_str:
+            batch_info_list = (
+                mrp.batch_inventory_info
+                if isinstance(mrp.batch_inventory_info, list)
+                else []
+            )
+            for material_item in batch_info_list:
+                mat_type = str(material_item.get("type") or "").upper()
+                mat_name = material_item.get("materialName") or "未知物料"
+                if mat_type == "SEMI":
+                    continue
+
+                try:
+                    required_qty = Decimal(str(material_item.get("requiredQty") or "0"))
+                except (InvalidOperation, ValueError, TypeError):
+                    raise ValidationError(
+                        f"MRP {mrp.mrp_id} 物料 {mat_name} 需求數量格式錯誤"
+                    )
+
+                batches_list = material_item.get("batches") or []
+                total_used_for_mat = Decimal(0)
+                selected_batch_count = 0
+
+                for batch in batches_list:
+                    used_raw = batch.get("used", "")
+                    if used_raw in [None, ""]:
                         continue
                     try:
-                        used_qty = Decimal(str(used_str))
-                    except (InvalidOperation, ValueError):
-                        continue
-                    if used_qty <= 0:
+                        used_qty = Decimal(str(used_raw))
+                    except (InvalidOperation, ValueError, TypeError):
+                        raise ValidationError(
+                            f"批次 {batch.get('batch_number') or '未知批號'} 使用量格式錯誤"
+                        )
+
+                    if used_qty < 0:
+                        raise ValidationError(
+                            f"批次 {batch.get('batch_number') or '未知批號'} 使用量不得為負數"
+                        )
+                    if used_qty == 0:
                         continue
 
                     batch_id = batch.get("id")
+                    if not batch_id:
+                        raise ValidationError(
+                            f"物料 {mat_name} 尚未選擇有效的批號庫存，無法建立生產單"
+                        )
+
                     try:
                         inventory = BatchInventory.objects.select_for_update().get(
-                            id=batch_id
+                            id=batch_id, is_active=True
                         )
                     except BatchInventory.DoesNotExist:
-                        raise ValidationError(f"找不到批次庫存 ID: {batch_id}")
+                        raise ValidationError(
+                            f"找不到啟用中的批次庫存 ID: {batch_id}（物料: {mat_name}），無法建立生產單"
+                        )
 
                     if inventory.remaining_qty < used_qty:
                         raise ValidationError(
-                            f"庫存不足！批次 {batch.get('batch_number')} 僅剩 {inventory.remaining_qty}，但需要扣除 {used_qty}"
+                            f"庫存不足！物料 {mat_name} 批次 {inventory.batch_number} 剩餘 {inventory.remaining_qty}，但需要扣除 {used_qty}，無法建立生產單"
                         )
 
-                    inventory.remaining_qty -= used_qty
-                    inventory.save(update_fields=["remaining_qty"])
+                    selected_batch_count += 1
+                    total_used_for_mat += used_qty
+                    deduction_plan.append((inventory, used_qty))
+
+                if required_qty > 0 and (
+                    selected_batch_count == 0
+                    or total_used_for_mat + Decimal("0.0001") < required_qty
+                ):
+                    raise ValidationError(
+                        f"物料 {mat_name} 批號未選齊或庫存不足（需求 {required_qty}，已分配 {total_used_for_mat}），無法建立生產單"
+                    )
+
+        # 2. 通過驗證後才實際扣除庫存
+        for inventory, used_qty in deduction_plan:
+            inventory.remaining_qty -= used_qty
+            inventory.save(update_fields=["remaining_qty"])
 
         def _generate_qc_metrics(product):
             standards = getattr(product, "qc_standards", [])
@@ -979,7 +1026,6 @@ class MaterialRequirementPlanViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
 
         other_materials = sorted(parent_mrp.batch_inventory_info, key=_smart_sort_key)
 
-        # 🌟 將 Frontend 傳入的包裝資訊與報價單ID，直接寫入生產單 vendor_info 以供後續查找
         parent_vendor_info = (
             parent_mrp.vendor_info.copy() if parent_mrp.vendor_info else {}
         )
@@ -1031,9 +1077,7 @@ class MaterialRequirementPlanViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
             child_po_infos = []
 
             for child_mrp in layer_children:
-                # 🌟 1. 捨棄 global_suffix，直接沿用 MRP 的精準流水號，確保單號完全對齊
                 new_order_number = child_mrp.mrp_id
-
                 child_product_code = getattr(child_mrp.product, "code", "")
 
                 semi_seq = ""
@@ -1042,7 +1086,6 @@ class MaterialRequirementPlanViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
                         semi_seq = m.get("sequence_num", "")
                         break
 
-                # 🌟 2. 判斷此子單是否為「包裝作業節點」 (依據我們寫入的 is_pack 標籤)
                 is_packaging = False
                 if isinstance(child_mrp.batch_inventory_info, list):
                     for info in child_mrp.batch_inventory_info:
@@ -1068,7 +1111,6 @@ class MaterialRequirementPlanViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
                 mrp_to_po_map[child_mrp.mrp_id] = child_po
                 created_pos.append(child_po)
 
-                # 只有當子單產品類型為 SEMI (半成品) 時，才額外建立內部批號庫存
                 if child_po.product.type == "SEMI":
                     BatchInventory.objects.get_or_create(
                         material=child_po.product,
@@ -1081,7 +1123,6 @@ class MaterialRequirementPlanViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
                         },
                     )
 
-                # 🌟 3. 在母單中加入這層子單的追蹤資訊，若為包裝單則換上專屬的標示
                 display_type = "PACKAGING" if is_packaging else "CHILD_PRODUCT"
                 display_name = (
                     f"{child_mrp.product.name} (包裝作業)"
@@ -3940,3 +3981,341 @@ class PurchaseInvoiceViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
             queryset = queryset.filter(invoice_date__lte=end_date)
 
         return queryset
+
+
+class MaterialShortageListViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
+    serializer_class = MaterialShortageListSerializer
+    filter_backends = [filters.DjangoFilterBackend, SearchFilter]
+    filterset_fields = ["status", "shortage_date", "source_mrp", "customer_order"]
+    search_fields = ["remark", "items__material__name", "items__material__code"]
+
+    def get_permissions(self):
+        return [IsAuthenticated()]
+
+    def get_queryset(self):
+        active_items_prefetch = Prefetch(
+            "items",
+            queryset=MaterialShortageItem.objects.filter(is_active=True)
+            .select_related("material", "purchase_requisition")
+            .order_by("id"),
+        )
+        return (
+            MaterialShortageList.objects.filter(is_active=True)
+            .select_related("source_mrp", "customer_order", "created_by")
+            .prefetch_related(active_items_prefetch)
+            .order_by("-shortage_date", "-id")
+        )
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        user = self.get_valid_user()
+        full_username = f"{user.last_name}{user.first_name}"
+
+        try:
+            instance.items.filter(is_active=True).update(is_active=False)
+            instance.is_active = False
+            instance.save(update_fields=["is_active"])
+
+            action_detail = (
+                f"{full_username} 刪除了物料缺料清單 #{instance.id} "
+                f"(日期: {instance.shortage_date}) 並停用其所有缺料明細"
+            )
+            self._record_db_log(instance, user, action_detail)
+        except Exception as exc:
+            raise ValidationError(f"刪除物料缺料清單失敗：{exc!s}")
+
+    @action(detail=True, methods=["post"], url_path="create_purchase_requisition")
+    @transaction.atomic
+    def create_purchase_requisition(self, request, pk=None):
+        """
+        依據前端逐筆填寫的請購明細資料，建立 PurchaseRequisition 與 PurchaseRequisitionItem，
+        並同步更新對應缺料明細的請購狀態與缺料清單狀態。
+        """
+        user = self.get_valid_user()
+        full_username = f"{user.last_name}{user.first_name}"
+        shortage_list = self.get_object()
+
+        raw_items = request.data.get("items")
+        if not isinstance(raw_items, list) or len(raw_items) == 0:
+            return Response(
+                {"error": "請至少提供一筆請購明細資料"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        applicant = (
+            request.data.get("applicant") or full_username.strip() or user.username
+        )
+        request_date = request.data.get("request_date") or timezone.localtime(
+            timezone.now()
+        ).strftime("%Y-%m-%d")
+
+        shortage_items_qs = shortage_list.items.filter(is_active=True).select_related(
+            "material"
+        )
+        by_item_id = {it.id: it for it in shortage_items_qs}
+        by_material_id = {}
+        for it in shortage_items_qs:
+            if it.material_id not in by_material_id and not it.is_purchased:
+                by_material_id[it.material_id] = it
+        for it in shortage_items_qs:
+            if it.material_id not in by_material_id:
+                by_material_id[it.material_id] = it
+
+        requested_mat_ids = []
+        for row in raw_items:
+            if not isinstance(row, dict):
+                return Response(
+                    {"error": "請購明細格式錯誤"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            s_item_id = row.get("shortage_item_id")
+            matched_s_item = (
+                by_item_id.get(int(s_item_id)) if s_item_id is not None else None
+            )
+            mat_id = (
+                row.get("material_id")
+                or row.get("material")
+                or (matched_s_item.material_id if matched_s_item else None)
+            )
+            if mat_id is not None:
+                requested_mat_ids.append(int(mat_id))
+
+        materials_map = {
+            m.id: m
+            for m in Material.objects.filter(
+                id__in=set(requested_mat_ids), is_active=True
+            ).only("id", "name", "unit")
+        }
+
+        normalized_items = []
+        matched_shortage_items = []
+
+        for row in raw_items:
+            s_item_id = row.get("shortage_item_id")
+            matched_s_item = None
+            if s_item_id is not None:
+                try:
+                    matched_s_item = by_item_id.get(int(s_item_id))
+                except (ValueError, TypeError):
+                    return Response(
+                        {"error": f"無效的 shortage_item_id: {s_item_id}"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if not matched_s_item:
+                    return Response(
+                        {"error": f"找不到所屬缺料明細 #{s_item_id}"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+            raw_mat_id = (
+                row.get("material_id")
+                or row.get("material")
+                or (matched_s_item.material_id if matched_s_item else None)
+            )
+            if raw_mat_id is None:
+                return Response(
+                    {"error": "請購明細缺少物料 ID"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            try:
+                mat_id_int = int(raw_mat_id)
+            except (ValueError, TypeError):
+                return Response(
+                    {"error": f"無效的物料 ID: {raw_mat_id}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            mat_obj = materials_map.get(mat_id_int)
+            if not mat_obj:
+                return Response(
+                    {"error": f"找不到啟用中的物料 ID: {mat_id_int}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if not matched_s_item:
+                matched_s_item = by_material_id.get(mat_id_int)
+
+            qty_val = row.get(
+                "quantity",
+                matched_s_item.shortage_qty if matched_s_item else None,
+            )
+            price_val = row.get("purchased_price")
+
+            if qty_val is None or qty_val == "":
+                return Response(
+                    {"error": f"物料 {mat_obj.name} 缺少請購數量"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if price_val is None or price_val == "":
+                return Response(
+                    {"error": f"物料 {mat_obj.name} 缺少採購單價"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            try:
+                if Decimal(str(qty_val)) <= 0:
+                    return Response(
+                        {"error": f"物料 {mat_obj.name} 的請購數量必須大於 0"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if Decimal(str(price_val)) < 0:
+                    return Response(
+                        {"error": f"物料 {mat_obj.name} 的採購單價不得為負數"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            except (InvalidOperation, ValueError, TypeError):
+                return Response(
+                    {"error": f"物料 {mat_obj.name} 的數量或單價格式錯誤"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            provider_id = row.get("material_provider_id")
+            if provider_id is None:
+                provider_id = row.get("material_provider")
+
+            normalized_item = {
+                "material_id": mat_id_int,
+                "quantity": qty_val,
+                "unit": row.get("unit")
+                or (matched_s_item.unit if matched_s_item else None)
+                or mat_obj.unit
+                or "Kg",
+                "purchased_price": price_val,
+                "material_provider_id": provider_id,
+                "expected_delivery_date": row.get("expected_delivery_date"),
+                "remark": row.get("remark")
+                if row.get("remark") is not None
+                else f"缺料清單 #{shortage_list.id} ({shortage_list.shortage_date})",
+                "in_stock_spec": row.get("in_stock_spec"),
+                "package_qty": row.get("package_qty"),
+                "aux_unit": row.get("aux_unit"),
+                "aux_quantity": row.get("aux_quantity"),
+            }
+            if row.get("is_done") is not None:
+                normalized_item["is_done"] = bool(row.get("is_done"))
+
+            normalized_items.append(normalized_item)
+            if matched_s_item:
+                matched_shortage_items.append(matched_s_item)
+
+        pr_payload = {
+            "request_date": request_date,
+            "applicant": applicant,
+            "status": request.data.get("status") or "waiting",
+            "items": normalized_items,
+        }
+        if request.data.get("invoices_payload") is not None:
+            pr_payload["invoices_payload"] = request.data.get("invoices_payload")
+
+        try:
+            pr_serializer = PurchaseRequisitionSerializer(
+                data=pr_payload, context={"request": request}
+            )
+            pr_serializer.is_valid(raise_exception=True)
+
+            items_data = pr_serializer.validated_data.pop("items", [])
+            invoices_payload = pr_serializer.validated_data.pop("invoices_payload", [])
+
+            pr_instance = pr_serializer.save(created_by=user)
+
+            created_items = []
+            for item_data in items_data:
+                created_items.append(
+                    PurchaseRequisitionItem.objects.create(
+                        requisition=pr_instance, **item_data
+                    )
+                )
+
+            item_by_id = {it.id: it for it in created_items}
+            item_by_name = {
+                it.material_name: it for it in created_items if it.material_name
+            }
+            done_item_ids = set()
+
+            for inv_data in invoices_payload:
+                inv_items = inv_data.pop("items", [])
+                inv_data.pop("requisitions", None)
+                invoice = PurchaseInvoice.objects.create(created_by=user, **inv_data)
+                invoice.requisitions.set([pr_instance])
+
+                for inv_item in inv_items:
+                    pr_item_obj = inv_item.get("pr_item")
+                    if not pr_item_obj and inv_item.get("item_name"):
+                        pr_item_obj = item_by_name.get(inv_item.get("item_name"))
+                    if pr_item_obj and pr_item_obj.id in item_by_id:
+                        inv_item["pr_item"] = item_by_id[pr_item_obj.id]
+                        done_item_ids.add(pr_item_obj.id)
+                    PurchaseInvoiceItem.objects.create(invoice=invoice, **inv_item)
+
+                PurchaseInvoiceLog.objects.create(
+                    invoice=invoice,
+                    user=user,
+                    action_detail=(
+                        f"{full_username} 建立了進貨發票 {invoice.invoice_number} "
+                        f"(透過請購單 #{pr_instance.id} / 缺料清單 #{shortage_list.id})"
+                    ),
+                )
+
+            if done_item_ids:
+                PurchaseRequisitionItem.objects.filter(
+                    id__in=done_item_ids, requisition=pr_instance
+                ).update(is_done=True)
+
+            target_s_ids = list({it.id for it in matched_shortage_items})
+            if target_s_ids:
+                MaterialShortageItem.objects.filter(
+                    id__in=target_s_ids,
+                    shortage_list=shortage_list,
+                    is_active=True,
+                ).update(is_purchased=True, purchase_requisition=pr_instance)
+
+            has_unpurchased = shortage_list.items.filter(
+                is_active=True, is_purchased=False
+            ).exists()
+            if not has_unpurchased and shortage_list.status != "COMPLETED":
+                shortage_list.status = "COMPLETED"
+                shortage_list.save(update_fields=["status"])
+
+            self._record_db_log(
+                pr_instance,
+                user,
+                f"{full_username} 建立了請購單 #{pr_instance.id} (來源缺料清單 #{shortage_list.id})",
+            )
+            self._record_db_log(
+                shortage_list,
+                user,
+                (
+                    f"{full_username} 由缺料清單 #{shortage_list.id} 建立請購單 "
+                    f"PR #{pr_instance.id} (共 {len(created_items)} 筆明細)"
+                ),
+            )
+
+            refreshed_pr = (
+                PurchaseRequisition.objects.filter(pk=pr_instance.pk)
+                .prefetch_related(
+                    Prefetch(
+                        "items",
+                        queryset=PurchaseRequisitionItem.objects.filter(
+                            is_active=True
+                        ).prefetch_related("generated_batches"),
+                    ),
+                    "invoices",
+                )
+                .first()
+            )
+            return Response(
+                {
+                    "message": "已成功產生物料請購單",
+                    "purchase_requisition": PurchaseRequisitionSerializer(
+                        refreshed_pr or pr_instance
+                    ).data,
+                },
+                status=status.HTTP_201_CREATED,
+            )
+
+        except Exception as exc:
+            return Response(
+                {"error": f"建立物料請購單失敗：{exc!s}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )

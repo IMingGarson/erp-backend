@@ -23,6 +23,8 @@ from .models import (
     MaterialProviderPrice,
     MaterialProviderQuotation,
     MaterialRequirementPlan,
+    MaterialShortageItem,
+    MaterialShortageList,
     MiscTransactionRecord,
     NutritionSnapshot,
     PackageOrder,
@@ -2467,3 +2469,149 @@ class PackageOrderSerializer(serializers.ModelSerializer):
             data["semi_material_name"] = ""
 
         return data
+
+
+class MaterialShortageItemSerializer(serializers.ModelSerializer):
+    id = serializers.IntegerField(required=False, allow_null=True)
+    material_id = serializers.PrimaryKeyRelatedField(
+        queryset=Material.objects.filter(is_active=True),
+        source="material",
+        write_only=True,
+    )
+    material_code = serializers.CharField(source="material.code", read_only=True)
+    material_name = serializers.CharField(source="material.name", read_only=True)
+    material_type = serializers.CharField(source="material.type", read_only=True)
+    material_unit = serializers.CharField(source="material.unit", read_only=True)
+    purchase_requisition_id = serializers.IntegerField(
+        source="purchase_requisition.id", read_only=True, allow_null=True
+    )
+
+    class Meta:
+        model = MaterialShortageItem
+        fields = [
+            "id",
+            "shortage_list",
+            "material",
+            "material_id",
+            "material_code",
+            "material_name",
+            "material_type",
+            "material_unit",
+            "required_qty",
+            "allocated_qty",
+            "shortage_qty",
+            "unit",
+            "is_purchased",
+            "purchase_requisition",
+            "purchase_requisition_id",
+            "remark",
+            "is_active",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "shortage_list",
+            "material",
+            "purchase_requisition",
+            "created_at",
+            "updated_at",
+        ]
+
+
+class MaterialShortageListSerializer(serializers.ModelSerializer):
+    items = MaterialShortageItemSerializer(many=True, required=False)
+    creator_name = serializers.SerializerMethodField()
+    source_mrp_id_str = serializers.CharField(
+        source="source_mrp.mrp_id", read_only=True, allow_null=True
+    )
+    customer_order_number = serializers.CharField(
+        source="customer_order.order_number", read_only=True, allow_null=True
+    )
+
+    class Meta:
+        model = MaterialShortageList
+        fields = [
+            "id",
+            "shortage_date",
+            "source_mrp",
+            "source_mrp_id_str",
+            "customer_order",
+            "customer_order_number",
+            "status",
+            "remark",
+            "items",
+            "is_active",
+            "created_by",
+            "creator_name",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "created_by",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_creator_name(self, obj):
+        if obj.created_by:
+            return f"{obj.created_by.last_name}{obj.created_by.first_name}"
+        return "系統產生"
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["items"] = MaterialShortageItemSerializer(
+            instance.items.filter(is_active=True).select_related(
+                "material", "purchase_requisition"
+            ),
+            many=True,
+        ).data
+        return data
+
+    @transaction.atomic
+    def create(self, validated_data):
+        items_data = validated_data.pop("items", [])
+        shortage_list = super().create(validated_data)
+
+        for item_data in items_data:
+            item_data.pop("id", None)
+            item_data.pop("shortage_list", None)
+            MaterialShortageItem.objects.create(
+                shortage_list=shortage_list, **item_data
+            )
+
+        return shortage_list
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        items_data = validated_data.pop("items", None)
+        instance = super().update(instance, validated_data)
+
+        if items_data is not None:
+            existing_items = {
+                item.id: item for item in instance.items.filter(is_active=True)
+            }
+            incoming_ids = set()
+
+            for item_data in items_data:
+                item_id = item_data.get("id")
+                item_data.pop("shortage_list", None)
+                if item_id and item_id in existing_items:
+                    incoming_ids.add(item_id)
+                    existing_item = existing_items[item_id]
+                    for attr, value in item_data.items():
+                        setattr(existing_item, attr, value)
+                    existing_item.save()
+                else:
+                    item_data.pop("id", None)
+                    MaterialShortageItem.objects.create(
+                        shortage_list=instance, **item_data
+                    )
+
+            for existing_id, existing_item in existing_items.items():
+                if existing_id not in incoming_ids:
+                    existing_item.is_active = False
+                    existing_item.save(update_fields=["is_active"])
+
+        return instance

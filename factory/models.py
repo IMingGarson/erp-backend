@@ -2228,3 +2228,102 @@ class PaymentWriteOff(models.Model):
     class Meta:
         db_table = "payment_write_offs"
         verbose_name = "單據沖銷明細"
+
+
+class MaterialShortageList(models.Model):
+    STATUS_CHOICES = (
+        ("PENDING", "待處理"),
+        ("COMPLETED", "已完成"),
+    )
+
+    id = models.AutoField(primary_key=True)
+    shortage_date = models.DateField(verbose_name="缺料統計日期")
+    source_mrp = models.ForeignKey(
+        MaterialRequirementPlan,
+        on_delete=models.DO_NOTHING,
+        null=True,
+        blank=True,
+        related_name="shortage_lists",
+        verbose_name="來源MRP單",
+    )
+    customer_order = models.ForeignKey(
+        CustomerOrder,
+        on_delete=models.DO_NOTHING,
+        null=True,
+        blank=True,
+        related_name="shortage_lists",
+        verbose_name="來源客戶訂購單",
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default="PENDING",
+        verbose_name="處理狀態",
+    )
+    remark = models.TextField(blank=True, null=True, verbose_name="備註")
+    is_active = models.BooleanField(
+        default=True, db_index=True, verbose_name="是否啟用"
+    )
+    created_by = models.ForeignKey(User, on_delete=models.DO_NOTHING)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "material_shortage_lists"
+        verbose_name = "物料缺料清單"
+        ordering = ["-shortage_date", "-id"]
+
+    def __str__(self):
+        return f"缺料清單 #{self.id} ({self.shortage_date})"
+
+
+class MaterialShortageItem(models.Model):
+    id = models.AutoField(primary_key=True)
+    shortage_list = models.ForeignKey(
+        MaterialShortageList,
+        on_delete=models.DO_NOTHING,
+        related_name="items",
+        verbose_name="所屬缺料清單",
+    )
+    material = models.ForeignKey(
+        Material,
+        on_delete=models.DO_NOTHING,
+        related_name="shortage_items",
+        verbose_name="缺料物料",
+    )
+    required_qty = models.DecimalField(
+        max_digits=15,
+        decimal_places=4,
+        default=Decimal("0.0000"),
+        verbose_name="需求數量",
+    )
+    allocated_qty = models.DecimalField(
+        max_digits=15,
+        decimal_places=4,
+        default=Decimal("0.0000"),
+        verbose_name="已分配庫存量",
+    )
+    shortage_qty = models.DecimalField(
+        max_digits=15, decimal_places=4, verbose_name="缺料數量"
+    )
+    unit = models.CharField(max_length=20, default="KG", verbose_name="單位")
+    is_purchased = models.BooleanField(default=False, verbose_name="是否已轉請購")
+    purchase_requisition = models.ForeignKey(
+        PurchaseRequisition,
+        on_delete=models.DO_NOTHING,
+        null=True,
+        blank=True,
+        related_name="shortage_items",
+        verbose_name="關聯請購單",
+    )
+    remark = models.TextField(blank=True, null=True, verbose_name="備註")
+    is_active = models.BooleanField(default=True, verbose_name="是否啟用")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "material_shortage_items"
+        verbose_name = "物料缺料明細"
+
+    def __str__(self):
+        return f"{self.shortage_list_id} - {self.material.name} (缺 {self.shortage_qty} {self.unit})"
