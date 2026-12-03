@@ -700,9 +700,21 @@ class PurchaseOrder(models.Model):
 
 class BatchInventory(models.Model):
     ADJUSTMENT_CHOICES = (("NONE", "無調整"), ("PROFIT", "盤盈"), ("LOSS", "盤虧"))
+    DISPOSAL_CHOICES = (
+        ("NONE", "無"),
+        ("SCRAP", "報廢"),
+        ("ZERO", "歸零"),
+        ("DISABLE", "停用"),
+    )
     id = models.AutoField(primary_key=True)
     material = models.ForeignKey(
         Material, on_delete=models.DO_NOTHING, verbose_name="物料"
+    )
+    disposal_type = models.CharField(
+        max_length=10,
+        choices=DISPOSAL_CHOICES,
+        default="NONE",
+        verbose_name="處置狀態",
     )
     batch_number = models.CharField(max_length=50, verbose_name="批號")
     original_qty = models.DecimalField(

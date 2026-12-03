@@ -2079,6 +2079,283 @@ class BatchInventoryViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
         # return [IsAuthenticated(), IsAdminOrEmployerOrReadOnly()]
         return [IsAuthenticated()]
 
+    def get_queryset(self):
+        include_inactive = str(
+            self.request.query_params.get("include_inactive") or ""
+        ).lower() in ["true", "1", "yes"]
+        base_qs = (
+            BatchInventory.objects.all()
+            if include_inactive
+            else BatchInventory.objects.filter(is_active=True)
+        )
+        logs_prefetch = Prefetch(
+            "logs",
+            queryset=BatchInventoryLog.objects.select_related("user").order_by(
+                "-created_at", "-id"
+            ),
+        )
+        return (
+            base_qs.select_related("material", "source_pr_item__requisition")
+            .prefetch_related(logs_prefetch)
+            .order_by("-id")
+        )
+
+    @action(detail=False, methods=["get"], url_path="active_usage")
+    def active_usage(self, request):
+        """
+        根據 batch_number（可選帶 batch_id）查詢目前有使用該批號的：
+        1. MaterialRequirementPlan: status='pending' 且 is_active=True
+        2. ProductionOrder: is_completed=False 且 is_active=True
+        回傳 (id, mrp_id) 與 (id, order_number) tuple 清單。
+        """
+        batch_number = str(request.query_params.get("batch_number") or "").strip()
+        batch_id = str(request.query_params.get("batch_id") or "").strip()
+
+        if not batch_number and not batch_id:
+            return Response(
+                {"error": "必須提供 batch_number 參數"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        def is_matched_batch(b_item):
+            if not isinstance(b_item, dict):
+                return False
+            same_num = bool(
+                batch_number
+                and str(b_item.get("batch_number") or "").strip() == batch_number
+            )
+            same_id = bool(batch_id and str(b_item.get("id") or "") == batch_id)
+            if not (same_num or same_id):
+                return False
+            try:
+                used_qty = Decimal(str(b_item.get("used") or "0") or "0")
+            except (InvalidOperation, ValueError, TypeError):
+                used_qty = Decimal(0)
+            return used_qty > 0
+
+        mrp_filter = Q(is_active=True, status="pending")
+        if batch_number and batch_id:
+            mrp_filter &= Q(batch_inventory_info__icontains=batch_number) | Q(
+                batch_inventory_info__icontains=f'"id": {batch_id}'
+            )
+        elif batch_number:
+            mrp_filter &= Q(batch_inventory_info__icontains=batch_number)
+        else:
+            mrp_filter &= Q(batch_inventory_info__icontains=f'"id": {batch_id}')
+
+        affected_mrps = []
+        seen_mrp_ids = set()
+        pending_mrps = (
+            MaterialRequirementPlan.objects.filter(mrp_filter)
+            .only("id", "mrp_id", "batch_inventory_info")
+            .order_by("-id")
+        )
+        for mrp in pending_mrps:
+            info_list = (
+                mrp.batch_inventory_info
+                if isinstance(mrp.batch_inventory_info, list)
+                else []
+            )
+            found = False
+            for mat_item in info_list:
+                if not isinstance(mat_item, dict):
+                    continue
+                for b_item in mat_item.get("batches") or []:
+                    if is_matched_batch(b_item):
+                        found = True
+                        break
+                if found:
+                    break
+            if found and mrp.id not in seen_mrp_ids:
+                seen_mrp_ids.add(mrp.id)
+                affected_mrps.append((mrp.id, mrp.mrp_id))
+
+        po_filter = Q(is_active=True, is_completed=False)
+        if batch_number and batch_id:
+            po_filter &= Q(materials_info__icontains=batch_number) | Q(
+                materials_info__icontains=f'"id": {batch_id}'
+            )
+        elif batch_number:
+            po_filter &= Q(materials_info__icontains=batch_number)
+        else:
+            po_filter &= Q(materials_info__icontains=f'"id": {batch_id}')
+
+        affected_pos = []
+        seen_po_ids = set()
+        active_pos = (
+            ProductionOrder.objects.filter(po_filter)
+            .only("id", "order_number", "materials_info")
+            .order_by("-id")
+        )
+        for po in active_pos:
+            mat_list = po.materials_info if isinstance(po.materials_info, list) else []
+            found = False
+            for mat_item in mat_list:
+                if not isinstance(mat_item, dict):
+                    continue
+                for b_item in mat_item.get("batches") or []:
+                    if is_matched_batch(b_item):
+                        found = True
+                        break
+                if found:
+                    break
+            if found and po.id not in seen_po_ids:
+                seen_po_ids.add(po.id)
+                affected_pos.append((po.id, po.order_number))
+
+        return Response(
+            {
+                "batch_number": batch_number,
+                "has_active_usage": bool(affected_mrps or affected_pos),
+                "affected_mrps": affected_mrps,
+                "affected_production_orders": affected_pos,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=["post"], url_path="dispose")
+    @transaction.atomic
+    def dispose(self, request, pk=None):
+        """
+        批號處置：報廢 (SCRAP)、歸零 (ZERO)、停用 (DISABLE)
+        若該批號有被使用於 pending 的 MRP 或未完工且啟用中的 ProductionOrder，則阻擋並回傳受影響單號。
+        """
+        user = self.get_valid_user()
+        target_batch = self.get_object()
+
+        action_type = str(request.data.get("action_type") or "").upper().strip()
+        valid_actions = {"SCRAP", "ZERO", "DISABLE"}
+        if action_type not in valid_actions:
+            return Response(
+                {
+                    "error": "無效的處置類型，僅支援 SCRAP（報廢）、ZERO（歸零）、DISABLE（停用）"
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            # 1. 優先鎖定目標批號列，避免併發 race condition
+            batch = BatchInventory.objects.select_for_update().get(pk=target_batch.pk)
+            b_num = str(batch.batch_number or "").strip()
+            b_id = str(batch.id)
+
+            def is_matched_batch(b_item):
+                if not isinstance(b_item, dict):
+                    return False
+                same_num = bool(
+                    b_num and str(b_item.get("batch_number") or "").strip() == b_num
+                )
+                same_id = str(b_item.get("id") or "") == b_id
+                if not (same_num or same_id):
+                    return False
+                try:
+                    used_qty = Decimal(str(b_item.get("used") or "0") or "0")
+                except (InvalidOperation, ValueError, TypeError):
+                    used_qty = Decimal(0)
+                return used_qty > 0
+
+            # 2. 依固定順序查詢受影響的 pending MRP 與未完工且啟用中的 ProductionOrder
+            mrp_filter = Q(is_active=True, status="pending") & (
+                Q(batch_inventory_info__icontains=b_num)
+                | Q(batch_inventory_info__icontains=f'"id": {b_id}')
+            )
+            affected_mrps = []
+            pending_mrps = (
+                MaterialRequirementPlan.objects.filter(mrp_filter)
+                .only("id", "mrp_id", "batch_inventory_info")
+                .order_by("id")
+            )
+            for mrp in pending_mrps:
+                info_list = (
+                    mrp.batch_inventory_info
+                    if isinstance(mrp.batch_inventory_info, list)
+                    else []
+                )
+                found = False
+                for mat_item in info_list:
+                    if not isinstance(mat_item, dict):
+                        continue
+                    for b_item in mat_item.get("batches") or []:
+                        if is_matched_batch(b_item):
+                            found = True
+                            break
+                    if found:
+                        break
+                if found and mrp.mrp_id not in affected_mrps:
+                    affected_mrps.append(mrp.mrp_id)
+
+            po_filter = Q(is_active=True, is_completed=False) & (
+                Q(materials_info__icontains=b_num)
+                | Q(materials_info__icontains=f'"id": {b_id}')
+            )
+            affected_pos = []
+            active_pos = (
+                ProductionOrder.objects.filter(po_filter)
+                .only("id", "order_number", "materials_info")
+                .order_by("id")
+            )
+            for po in active_pos:
+                mat_list = (
+                    po.materials_info if isinstance(po.materials_info, list) else []
+                )
+                found = False
+                for mat_item in mat_list:
+                    if not isinstance(mat_item, dict):
+                        continue
+                    for b_item in mat_item.get("batches") or []:
+                        if is_matched_batch(b_item):
+                            found = True
+                            break
+                    if found:
+                        break
+                if found and po.order_number not in affected_pos:
+                    affected_pos.append(po.order_number)
+
+            if affected_mrps or affected_pos:
+                return Response(
+                    {
+                        "error": "此批號目前仍有使用中的 MRP 或未完工生產單，無法執行處置",
+                        "affected_mrps": affected_mrps,
+                        "affected_production_orders": affected_pos,
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            update_fields = ["disposal_type"]
+            batch.disposal_type = action_type
+
+            if action_type == "ZERO":
+                batch.remaining_qty = Decimal("0.0000")
+                update_fields.append("remaining_qty")
+                action_label = "歸零"
+            elif action_type == "SCRAP":
+                batch.is_active = False
+                update_fields.append("is_active")
+                action_label = "報廢"
+            else:  # DISABLE
+                batch.is_active = False
+                update_fields.append("is_active")
+                action_label = "停用"
+
+            batch.save(update_fields=update_fields)
+
+            self._record_db_log(
+                batch,
+                user,
+                f"{user.last_name}{user.first_name} 對批號 {batch.batch_number} 執行了「{action_label}」處置",
+            )
+
+            serializer = self.get_serializer(batch)
+            return Response(
+                {
+                    "message": f"批號 {batch.batch_number} 已完成{action_label}",
+                    "data": serializer.data,
+                },
+                status=status.HTTP_200_OK,
+            )
+        except Exception as exc:
+            raise ValidationError(f"批號處置失敗：{exc!s}")
+
     @action(detail=False, methods=["get"], url_path="replaceable_batches")
     def replaceable_batches(self, request):
         """

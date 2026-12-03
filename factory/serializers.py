@@ -11,6 +11,7 @@ from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from .models import (
     BOM,
     BatchInventory,
+    BatchInventoryLog,
     BatchQCRecord,
     CustomerOrder,
     CustomerQuotation,
@@ -821,11 +822,39 @@ class PurchaseRequisitionItemSimpleSerializer(serializers.ModelSerializer):
         ]
 
 
+class BatchInventoryLogSimpleSerializer(serializers.ModelSerializer):
+    username = serializers.CharField(source="user.username", read_only=True)
+    user_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = BatchInventoryLog
+        fields = [
+            "id",
+            "username",
+            "user_name",
+            "action_detail",
+            "created_at",
+        ]
+        read_only_fields = ["id", "created_at"]
+
+    def get_user_name(self, obj):
+        if obj.user:
+            return (
+                f"{obj.user.last_name}{obj.user.first_name}".strip()
+                or obj.user.username
+            )
+        return "系統"
+
+
 class BatchInventorySerializer(serializers.ModelSerializer):
     material_id = serializers.CharField(source="material.id", read_only=True)
     material_name = serializers.CharField(source="material.name", read_only=True)
     unit = serializers.CharField(source="material.unit", read_only=True)
     material_type = serializers.CharField(source="material.type", read_only=True)
+    disposal_type_display = serializers.CharField(
+        source="get_disposal_type_display", read_only=True
+    )
+    logs = BatchInventoryLogSimpleSerializer(many=True, read_only=True)
     source_pr_item_id = serializers.PrimaryKeyRelatedField(
         queryset=PurchaseRequisitionItem.objects.all(),
         source="source_pr_item",
@@ -849,6 +878,9 @@ class BatchInventorySerializer(serializers.ModelSerializer):
             "expiration_date",
             "adjustment_type",
             "adjustment_qty",
+            "disposal_type",
+            "disposal_type_display",
+            "logs",
             "is_active",
             "created_by",
             "created_at",
@@ -866,7 +898,15 @@ class BatchInventorySerializer(serializers.ModelSerializer):
             "source_pr_item_id",
             "source_pr_item_detail",
         ]
-        read_only_fields = ["id", "created_at", "updated_at", "created_by"]
+        read_only_fields = [
+            "id",
+            "disposal_type",
+            "disposal_type_display",
+            "logs",
+            "created_at",
+            "updated_at",
+            "created_by",
+        ]
 
 
 class BOMMaterialMinimalSerializer(serializers.ModelSerializer):
