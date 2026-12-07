@@ -3889,32 +3889,76 @@ class AccountingReportViewSet(viewsets.ViewSet):
     def ar_report(self, request):
         """
         應收帳款 (Accounts Receivable) 對帳與單一客戶銷貨單狀態查詢
-        以 DeliveryNote (銷貨單) 為基礎，依據時間區間與客戶動態加總並列出明細狀態。
+        1. 月份歸屬規則：無 return_type 時看 delivery_notes.created_at（本地時區 YYYY-MM）；
+           有 return_type 時看 return_date（缺省則退回 created_at 本地日期）。
+        2. 銷貨單第一列保留原始金額/小計/總計（original_total_amount / original_tax_amount /
+           original_grand_total），異動另以獨立欄位與 movement_groups 呈現。
+        3. 同月份內若有相同單據（note_id / note_number）的異動，會排在一起方便檢視。
         """
         start_date = request.query_params.get("start_date")
         end_date = request.query_params.get("end_date")
         customer_code = request.query_params.get("customer_code")
         payment_status_filter = request.query_params.get("payment_status")
 
-        queryset = (
-            DeliveryNote.objects.filter(is_active=True)
-            .select_related("production_order__product")
-            .order_by("-note_date", "-id")
+        base_qs = DeliveryNote.objects.filter(is_active=True).select_related(
+            "production_order__product"
         )
-
-        if start_date:
-            queryset = queryset.filter(note_date__gte=start_date)
-        if end_date:
-            queryset = queryset.filter(note_date__lte=end_date)
         if customer_code:
-            queryset = queryset.filter(customer_info__code=customer_code)
+            base_qs = base_qs.filter(customer_info__code=customer_code)
+
+        def _get_created_local(note):
+            return timezone.localtime(note.created_at) if note.created_at else None
+
+        def _get_group_month(note):
+            if note.return_type:
+                if note.return_date:
+                    return note.return_date.strftime("%Y-%m")
+                c_local = _get_created_local(note)
+                return c_local.strftime("%Y-%m") if c_local else "UNKNOWN"
+            c_local = _get_created_local(note)
+            if c_local:
+                return c_local.strftime("%Y-%m")
+            return note.note_date.strftime("%Y-%m") if note.note_date else "UNKNOWN"
+
+        def _get_effective_date_str(note):
+            if note.return_type:
+                if note.return_date:
+                    return note.return_date.strftime("%Y-%m-%d")
+                c_local = _get_created_local(note)
+                return c_local.strftime("%Y-%m-%d") if c_local else ""
+            return note.note_date.strftime("%Y-%m-%d") if note.note_date else ""
+
+        # 1. 查詢區間內的銷貨單（以 note_date 為準）
+        in_range_notes = list(base_qs.order_by("-note_date", "-id"))
+        filtered_notes = []
+        for note in in_range_notes:
+            n_date_str = note.note_date.strftime("%Y-%m-%d") if note.note_date else ""
+            if start_date and n_date_str and n_date_str < start_date:
+                continue
+            if end_date and n_date_str and n_date_str > end_date:
+                continue
+            filtered_notes.append(note)
+
+        # 2. 撈出有異動（return_type 存在）且異動日期落在查詢區間內的跨月銷貨單
+        movement_in_range_notes = []
+        if start_date or end_date:
+            mov_candidates = base_qs.filter(return_type__isnull=False).exclude(
+                return_type=""
+            )
+            existing_ids = {n.id for n in filtered_notes}
+            for note in mov_candidates.order_by("-return_date", "-id"):
+                if note.id in existing_ids:
+                    continue
+                eff_date_str = _get_effective_date_str(note)
+                if start_date and eff_date_str and eff_date_str < start_date:
+                    continue
+                if end_date and eff_date_str and eff_date_str > end_date:
+                    continue
+                movement_in_range_notes.append(note)
 
         ar_data = {}
-        for note in queryset:
-            note_status = note.payment_status
-            if payment_status_filter and note_status != payment_status_filter:
-                continue
 
+        def _ensure_customer_bucket(note):
             c_code = note.customer_info.get("code", "")
             c_name = note.customer_info.get("name", "")
             if c_code not in ar_data:
@@ -3933,20 +3977,83 @@ class AccountingReportViewSet(viewsets.ViewSet):
                     "total_paid_amount": 0.0,
                     "total_unpaid_amount": 0.0,
                     "delivery_notes": [],
+                    "movement_groups": {},
                 }
+            return ar_data[c_code]
 
-            total_amt = float(note.total_amount or 0) if note.return_type == None else 0
-            tax_amt = float(note.tax_amount or 0) if note.return_type == None else 0
-            net_grand_total = float(note.net_grand_total)
-            # 付款金額：異常狀態訂單則是為 paid_amount - return_amount
-            paid_amt = (
-                float(note.paid_amount or 0)
-                if note.return_type == None
-                else float(note.paid_amount or 0) - float(note.return_amount or 0)
+        # 處理 note_date 落在區間內的單據
+        for note in filtered_notes:
+            eff_date_str = _get_effective_date_str(note)
+            group_key = _get_group_month(note)
+
+            # 判斷該單據的異動是否發生在「目前查詢區間」內；若為隔月異動，當月不將其視為當月異常
+            is_movement_in_current_period = bool(note.return_type)
+            if is_movement_in_current_period:
+                if start_date and eff_date_str and eff_date_str < start_date:
+                    is_movement_in_current_period = False
+                if end_date and eff_date_str and eff_date_str > end_date:
+                    is_movement_in_current_period = False
+
+            effective_return_type = (
+                note.return_type if is_movement_in_current_period else None
             )
-            # 尚未付款金額：有異常直接設定為0
-            unpaid_amt = (
-                float(note.unpaid_amount or 0) if note.return_type == None else 0
+            effective_return_amount = (
+                float(note.return_amount or 0) if is_movement_in_current_period else 0.0
+            )
+            effective_return_qty = (
+                float(note.return_qty or 0) if is_movement_in_current_period else 0.0
+            )
+            effective_return_items = (
+                note.return_items if is_movement_in_current_period else []
+            )
+            effective_return_detail = (
+                note.return_detail if is_movement_in_current_period else ""
+            )
+            effective_return_date = (
+                eff_date_str if is_movement_in_current_period else None
+            )
+
+            note_status = (
+                note.payment_status
+                if is_movement_in_current_period
+                else (
+                    "UNPAID"
+                    if (note.paid_amount or Decimal("0.00")) <= 0
+                    else (
+                        "PAID"
+                        if (note.paid_amount or Decimal("0.00"))
+                        >= (note.grand_total or Decimal("0.00"))
+                        else "PARTIAL"
+                    )
+                )
+            )
+            if payment_status_filter and note_status != payment_status_filter:
+                continue
+
+            bucket = _ensure_customer_bucket(note)
+            c_code = note.customer_info.get("code", "")
+
+            orig_total_amt = float(note.total_amount or 0)
+            orig_tax_amt = float(note.tax_amount or 0)
+            orig_grand_total = float(note.grand_total or 0)
+
+            total_amt = orig_total_amt if effective_return_type is None else 0.0
+            tax_amt = orig_tax_amt if effective_return_type is None else 0.0
+
+            if is_movement_in_current_period:
+                net_grand_total = float(note.net_grand_total)
+                paid_amt = float(note.paid_amount or 0) - float(note.return_amount or 0)
+                unpaid_amt = 0.0
+            else:
+                paid_raw = float(note.paid_amount or 0)
+                net_grand_total = orig_grand_total
+                paid_amt = paid_raw
+                unpaid_amt = max(orig_grand_total - paid_raw, 0.0)
+
+            deducted_amt = (
+                max(orig_grand_total - net_grand_total, 0.0)
+                if is_movement_in_current_period
+                else 0.0
             )
 
             ar_data[c_code]["grand_total"] += net_grand_total
@@ -3960,6 +4067,10 @@ class AccountingReportViewSet(viewsets.ViewSet):
                 if note.production_order and note.production_order.product
                 else ""
             )
+            created_local = _get_created_local(note)
+            created_at_str = (
+                created_local.strftime("%Y-%m-%d %H:%M:%S") if created_local else ""
+            )
 
             ar_data[c_code]["delivery_notes"].append(
                 {
@@ -3968,21 +4079,113 @@ class AccountingReportViewSet(viewsets.ViewSet):
                     "note_date": note.note_date.strftime("%Y-%m-%d")
                     if note.note_date
                     else "",
+                    "created_at": created_at_str,
+                    "group_month": group_key,
                     "product_name": product_name,
                     "spec": note.spec or "",
                     "quantity": float(note.quantity or 0),
                     "unit": note.unit or "",
-                    "grand_total": net_grand_total,  # 帶入淨總額
+                    "sales_price": float(note.sales_price or 0),
+                    "original_total_amount": orig_total_amt,
+                    "original_tax_amount": orig_tax_amt,
+                    "original_grand_total": orig_grand_total,
+                    "grand_total": net_grand_total,
                     "paid_amount": paid_amt,
                     "unpaid_amount": unpaid_amt,
                     "payment_status": note_status,
-                    "return_type": note.return_type,
-                    "return_amount": float(note.return_amount or 0),
-                    "return_qty": float(note.return_qty or 0),
+                    "return_type": effective_return_type,
+                    "return_amount": effective_return_amount,
+                    "deducted_amount": deducted_amt,
+                    "return_qty": effective_return_qty,
+                    "return_items": effective_return_items,
+                    "return_detail": effective_return_detail,
+                    "return_date": effective_return_date,
                 }
             )
 
-        return Response(list(ar_data.values()), status=status.HTTP_200_OK)
+            if is_movement_in_current_period:
+                bucket["movement_groups"].setdefault(group_key, []).append(
+                    {
+                        "id": note.id,
+                        "note_number": note.note_number,
+                        "note_date": note.note_date.strftime("%Y-%m-%d")
+                        if note.note_date
+                        else "",
+                        "created_at": created_at_str,
+                        "group_month": group_key,
+                        "product_name": product_name,
+                        "spec": note.spec or "",
+                        "quantity": float(note.quantity or 0),
+                        "unit": note.unit or "",
+                        "sales_price": float(note.sales_price or 0),
+                        "return_type": note.return_type,
+                        "return_amount": effective_return_amount,
+                        "return_qty": effective_return_qty,
+                        "return_items": effective_return_items,
+                        "return_detail": effective_return_detail,
+                        "return_date": eff_date_str,
+                    }
+                )
+
+        # 處理隔月發生異動、但原銷貨單 note_date 不在查詢區間內的單據
+        for note in movement_in_range_notes:
+            bucket = _ensure_customer_bucket(note)
+            eff_date_str = _get_effective_date_str(note)
+            group_key = _get_group_month(note)
+            created_local = _get_created_local(note)
+            created_at_str = (
+                created_local.strftime("%Y-%m-%d %H:%M:%S") if created_local else ""
+            )
+            product_name = (
+                note.production_order.product.name
+                if note.production_order and note.production_order.product
+                else ""
+            )
+            ret_amt = float(note.return_amount or 0)
+            if note.return_type == "ALLOWANCE":
+                bucket["grand_total"] -= ret_amt
+
+            bucket["movement_groups"].setdefault(group_key, []).append(
+                {
+                    "id": note.id,
+                    "note_number": note.note_number,
+                    "note_date": note.note_date.strftime("%Y-%m-%d")
+                    if note.note_date
+                    else "",
+                    "created_at": created_at_str,
+                    "group_month": group_key,
+                    "product_name": product_name,
+                    "spec": note.spec or "",
+                    "quantity": float(note.quantity or 0),
+                    "unit": note.unit or "",
+                    "sales_price": float(note.sales_price or 0),
+                    "return_type": note.return_type,
+                    "return_amount": ret_amt,
+                    "return_qty": float(note.return_qty or 0),
+                    "return_items": note.return_items or [],
+                    "return_detail": note.return_detail or "",
+                    "return_date": eff_date_str,
+                }
+            )
+
+        result_list = []
+        for c_code, row in ar_data.items():
+            grouped_list = []
+            for g_key, g_items in sorted(
+                row["movement_groups"].items(), key=lambda x: x[0]
+            ):
+                sorted_items = sorted(
+                    g_items,
+                    key=lambda item: (
+                        str(item.get("note_number") or ""),
+                        int(item.get("id") or 0),
+                    ),
+                )
+                grouped_list.append({"group_key": g_key, "items": sorted_items})
+            row["movement_groups"] = grouped_list
+            result_list.append(row)
+
+        return Response(result_list, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=["get"])
     def ap_report(self, request):

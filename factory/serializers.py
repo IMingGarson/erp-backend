@@ -1729,6 +1729,7 @@ class DeliveryNoteSerializer(serializers.ModelSerializer):
     )
     is_fully_paid = serializers.BooleanField(read_only=True)
     payment_status = serializers.CharField(read_only=True)
+    updated_at = serializers.DateTimeField(format="%Y-%m-%d %H:%M:%S", read_only=True)
 
     class Meta:
         model = DeliveryNote
