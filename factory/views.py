@@ -4252,6 +4252,132 @@ class AccountingReportViewSet(viewsets.ViewSet):
 
         return Response(list(ap_data.values()), status=status.HTTP_200_OK)
 
+    @action(detail=False, methods=["post"], url_path="ap_movement")
+    @transaction.atomic
+    def ap_movement(self, request):
+        """
+        應付貨款退貨／折讓異動：
+        - 手動指定批號 (batch_id)、異動類型 (RETURN / ALLOWANCE)、退回貨量 (return_qty)、金額 (return_amount)
+        - 透過 select_for_update 鎖定批號並扣減 remaining_qty，記錄 return_type 與可選 disposal_type，寫入批號異動紀錄
+        """
+        user = request.user if request.user and request.user.is_authenticated else None
+        if not user:
+            raise NotAuthenticated("無法識別使用者身分，拒絕操作。")
+
+        batch_id = request.data.get("batch_id")
+        movement_type = (
+            str(request.data.get("movement_type") or "RETURN").upper().strip()
+        )
+        disposal_type_raw = request.data.get("disposal_type")
+        return_qty_raw = request.data.get("return_qty", 0)
+        return_amount_raw = request.data.get("return_amount", 0)
+        detail = (request.data.get("detail") or "").strip()
+
+        if movement_type not in ["RETURN", "ALLOWANCE"]:
+            return Response(
+                {"error": "無效的異動類型，僅支援 RETURN（退貨）或 ALLOWANCE（折讓）"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        valid_disposals = {choice[0] for choice in BatchInventory.DISPOSAL_CHOICES}
+        disposal_type = None
+        if disposal_type_raw is not None and str(disposal_type_raw).strip() != "":
+            disposal_type = str(disposal_type_raw).upper().strip()
+            if disposal_type not in valid_disposals:
+                return Response(
+                    {"error": "無效的處置狀態"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        if not batch_id:
+            return Response(
+                {"error": "必須選擇批號 (batch_id)"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            qty = Decimal(str(return_qty_raw if return_qty_raw != "" else 0))
+            amt = Decimal(str(return_amount_raw if return_amount_raw != "" else 0))
+        except (InvalidOperation, ValueError, TypeError):
+            return Response(
+                {"error": "數量或金額格式錯誤"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if qty < 0 or amt < 0:
+            return Response(
+                {"error": "數量與金額不得為負數"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if movement_type == "RETURN" and qty <= 0:
+            return Response(
+                {"error": "退貨異動必須輸入大於 0 的退回貨量"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            parsed_date = timezone.localtime(timezone.now()).date()
+            batch = BatchInventory.objects.select_for_update().get(
+                id=int(batch_id), is_active=True
+            )
+            update_fields = ["return_type"]
+            batch.return_type = movement_type
+
+            if qty > 0:
+                if batch.remaining_qty < qty:
+                    return Response(
+                        {
+                            "error": f"批號 {batch.batch_number} 剩餘庫存不足（剩餘 {batch.remaining_qty}，欲扣 {qty}）"
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                batch.remaining_qty -= qty
+                update_fields.append("remaining_qty")
+
+            if disposal_type:
+                batch.disposal_type = disposal_type
+                update_fields.append("disposal_type")
+
+            batch.save(update_fields=update_fields)
+
+            type_label = "退貨" if movement_type == "RETURN" else "折讓"
+            full_username = (
+                f"{user.last_name}{user.first_name}".strip() or user.username
+            )
+            log_detail = (
+                f"{full_username} 對批號 {batch.batch_number} 執行應付{type_label}"
+                f"（日期: {parsed_date}，扣減貨量: {qty}，金額: ${amt}，原因: {detail or '無'}）"
+            )
+            BatchInventoryLog.objects.create(
+                batch_inventory=batch,
+                user=user,
+                action_detail=log_detail,
+            )
+
+            return Response(
+                {
+                    "message": f"已完成應付{type_label}並更新批號 {batch.batch_number} 庫存",
+                    "batch_id": batch.id,
+                    "batch_number": batch.batch_number,
+                    "remaining_qty": float(batch.remaining_qty),
+                    "return_type": batch.return_type,
+                    "disposal_type": batch.disposal_type,
+                    "movement_type": movement_type,
+                    "return_qty": float(qty),
+                    "return_amount": float(amt),
+                    "movement_date": parsed_date.strftime("%Y-%m-%d"),
+                    "detail": detail,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        except (ValueError, TypeError, BatchInventory.DoesNotExist):
+            return Response(
+                {"error": "找不到啟用中的批號庫存"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
 
 class MiscTransactionRecordViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
     """管理公司雜支、零用金提領紀錄"""

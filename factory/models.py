@@ -716,6 +716,9 @@ class BatchInventory(models.Model):
         default="NONE",
         verbose_name="處置狀態",
     )
+    return_type = models.CharField(
+        max_length=20, blank=True, null=True, verbose_name="異動類型"
+    )
     batch_number = models.CharField(max_length=50, verbose_name="批號")
     original_qty = models.DecimalField(
         max_digits=15, decimal_places=4, verbose_name="初始數量"

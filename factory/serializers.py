@@ -879,6 +879,7 @@ class BatchInventorySerializer(serializers.ModelSerializer):
             "adjustment_type",
             "adjustment_qty",
             "disposal_type",
+            "return_type",
             "disposal_type_display",
             "logs",
             "is_active",
