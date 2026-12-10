@@ -819,6 +819,7 @@ class PurchaseRequisitionItemSimpleSerializer(serializers.ModelSerializer):
             "total_received_qty",
             "is_fully_received",
             "quantity",
+            "remark",
         ]
 
 
@@ -880,6 +881,8 @@ class BatchInventorySerializer(serializers.ModelSerializer):
             "adjustment_qty",
             "disposal_type",
             "return_type",
+            "return_amount",
+            "return_qty",
             "disposal_type_display",
             "logs",
             "is_active",

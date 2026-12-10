@@ -1,10 +1,10 @@
 import math
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from django.contrib.auth.models import User
 from django.db import models
-from django.db.models import DecimalField, ExpressionWrapper, F, Sum
+from django.db.models import DecimalField, ExpressionWrapper, F, Q, Sum
 from django.utils import timezone
 
 TYPE_CHOICES = (
@@ -719,6 +719,18 @@ class BatchInventory(models.Model):
     return_type = models.CharField(
         max_length=20, blank=True, null=True, verbose_name="異動類型"
     )
+    return_amount = models.DecimalField(
+        max_digits=15,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        verbose_name="退貨/折讓金額",
+    )
+    return_qty = models.DecimalField(
+        max_digits=15,
+        decimal_places=4,
+        default=Decimal("0.0000"),
+        verbose_name="退貨扣減數量",
+    )
     batch_number = models.CharField(max_length=50, verbose_name="批號")
     original_qty = models.DecimalField(
         max_digits=15, decimal_places=4, verbose_name="初始數量"
@@ -786,6 +798,107 @@ class BatchInventory(models.Model):
             )
         ]
         verbose_name = "批號庫存"
+
+    def get_active_usage(self, include_tuple=False):
+        """
+        檢查此批號目前是否有被使用於：
+        1. is_active=True 且 status='pending' 的 MaterialRequirementPlan
+        2. is_active=True 且 is_completed=False 的 ProductionOrder
+        """
+
+        b_num = str(self.batch_number or "").strip()
+        b_id = str(self.id or "").strip()
+
+        def _is_matched_batch(b_item):
+            if not isinstance(b_item, dict):
+                return False
+            same_num = bool(
+                b_num and str(b_item.get("batch_number") or "").strip() == b_num
+            )
+            same_id = bool(b_id and str(b_item.get("id") or "").strip() == b_id)
+            if not (same_num or same_id):
+                return False
+            try:
+                used_qty = Decimal(str(b_item.get("used") or "0") or "0")
+            except (InvalidOperation, ValueError, TypeError):
+                used_qty = Decimal(0)
+            return used_qty > 0
+
+        affected_mrps = []
+        seen_mrp_keys = set()
+        if b_num or b_id:
+            mrp_q = Q(is_active=True, status="pending")
+            if b_num and b_id:
+                mrp_q &= Q(batch_inventory_info__icontains=b_num) | Q(
+                    batch_inventory_info__icontains=f'"id": {b_id}'
+                )
+            elif b_num:
+                mrp_q &= Q(batch_inventory_info__icontains=b_num)
+            else:
+                mrp_q &= Q(batch_inventory_info__icontains=f'"id": {b_id}')
+
+            pending_mrps = (
+                MaterialRequirementPlan.objects.filter(mrp_q)
+                .only("id", "mrp_id", "batch_inventory_info")
+                .order_by("id")
+            )
+            for mrp in pending_mrps:
+                info_list = (
+                    mrp.batch_inventory_info
+                    if isinstance(mrp.batch_inventory_info, list)
+                    else []
+                )
+                matched = any(
+                    _is_matched_batch(b_item)
+                    for mat_item in info_list
+                    if isinstance(mat_item, dict)
+                    for b_item in (mat_item.get("batches") or [])
+                )
+                if matched:
+                    key = (mrp.id, mrp.mrp_id) if include_tuple else mrp.mrp_id
+                    if key not in seen_mrp_keys:
+                        seen_mrp_keys.add(key)
+                        affected_mrps.append(key)
+
+        affected_pos = []
+        seen_po_keys = set()
+        if b_num or b_id:
+            po_q = Q(is_active=True, is_completed=False)
+            if b_num and b_id:
+                po_q &= Q(materials_info__icontains=b_num) | Q(
+                    materials_info__icontains=f'"id": {b_id}'
+                )
+            elif b_num:
+                po_q &= Q(materials_info__icontains=b_num)
+            else:
+                po_q &= Q(materials_info__icontains=f'"id": {b_id}')
+
+            active_pos = (
+                ProductionOrder.objects.filter(po_q)
+                .only("id", "order_number", "materials_info")
+                .order_by("id")
+            )
+            for po in active_pos:
+                mat_list = (
+                    po.materials_info if isinstance(po.materials_info, list) else []
+                )
+                matched = any(
+                    _is_matched_batch(b_item)
+                    for mat_item in mat_list
+                    if isinstance(mat_item, dict)
+                    for b_item in (mat_item.get("batches") or [])
+                )
+                if matched:
+                    key = (po.id, po.order_number) if include_tuple else po.order_number
+                    if key not in seen_po_keys:
+                        seen_po_keys.add(key)
+                        affected_pos.append(key)
+
+        return {
+            "has_active_usage": bool(affected_mrps or affected_pos),
+            "affected_mrps": affected_mrps,
+            "affected_production_orders": affected_pos,
+        }
 
 
 class NutritionSnapshot(models.Model):

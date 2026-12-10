@@ -2088,6 +2088,15 @@ class BatchInventoryViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
             if include_inactive
             else BatchInventory.objects.filter(is_active=True)
         )
+
+        provider_id = self.request.query_params.get(
+            "material_provider"
+        ) or self.request.query_params.get("material_provider_id")
+        if provider_id:
+            base_qs = base_qs.filter(
+                source_pr_item__material_provider_id=provider_id
+            ).exclude(material__type__in=["PRODUCTION", "SEMI"])
+
         logs_prefetch = Prefetch(
             "logs",
             queryset=BatchInventoryLog.objects.select_related("user").order_by(
@@ -2103,10 +2112,7 @@ class BatchInventoryViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
     @action(detail=False, methods=["get"], url_path="active_usage")
     def active_usage(self, request):
         """
-        根據 batch_number（可選帶 batch_id）查詢目前有使用該批號的：
-        1. MaterialRequirementPlan: status='pending' 且 is_active=True
-        2. ProductionOrder: is_completed=False 且 is_active=True
-        回傳 (id, mrp_id) 與 (id, order_number) tuple 清單。
+        根據 batch_number（可選帶 batch_id）查詢目前有使用該批號的 pending MRP 與未完工 ProductionOrder。
         """
         batch_number = str(request.query_params.get("batch_number") or "").strip()
         batch_id = str(request.query_params.get("batch_id") or "").strip()
@@ -2117,98 +2123,25 @@ class BatchInventoryViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        def is_matched_batch(b_item):
-            if not isinstance(b_item, dict):
-                return False
-            same_num = bool(
-                batch_number
-                and str(b_item.get("batch_number") or "").strip() == batch_number
-            )
-            same_id = bool(batch_id and str(b_item.get("id") or "") == batch_id)
-            if not (same_num or same_id):
-                return False
-            try:
-                used_qty = Decimal(str(b_item.get("used") or "0") or "0")
-            except (InvalidOperation, ValueError, TypeError):
-                used_qty = Decimal(0)
-            return used_qty > 0
+        target_batch = None
+        if batch_id:
+            target_batch = self.get_queryset().filter(pk=batch_id).first()
+        if not target_batch and batch_number:
+            target_batch = self.get_queryset().filter(batch_number=batch_number).first()
 
-        mrp_filter = Q(is_active=True, status="pending")
-        if batch_number and batch_id:
-            mrp_filter &= Q(batch_inventory_info__icontains=batch_number) | Q(
-                batch_inventory_info__icontains=f'"id": {batch_id}'
-            )
-        elif batch_number:
-            mrp_filter &= Q(batch_inventory_info__icontains=batch_number)
-        else:
-            mrp_filter &= Q(batch_inventory_info__icontains=f'"id": {batch_id}')
-
-        affected_mrps = []
-        seen_mrp_ids = set()
-        pending_mrps = (
-            MaterialRequirementPlan.objects.filter(mrp_filter)
-            .only("id", "mrp_id", "batch_inventory_info")
-            .order_by("-id")
+        probe_batch = target_batch or BatchInventory(
+            id=int(batch_id) if batch_id.isdigit() else None,
+            batch_number=batch_number,
         )
-        for mrp in pending_mrps:
-            info_list = (
-                mrp.batch_inventory_info
-                if isinstance(mrp.batch_inventory_info, list)
-                else []
-            )
-            found = False
-            for mat_item in info_list:
-                if not isinstance(mat_item, dict):
-                    continue
-                for b_item in mat_item.get("batches") or []:
-                    if is_matched_batch(b_item):
-                        found = True
-                        break
-                if found:
-                    break
-            if found and mrp.id not in seen_mrp_ids:
-                seen_mrp_ids.add(mrp.id)
-                affected_mrps.append((mrp.id, mrp.mrp_id))
-
-        po_filter = Q(is_active=True, is_completed=False)
-        if batch_number and batch_id:
-            po_filter &= Q(materials_info__icontains=batch_number) | Q(
-                materials_info__icontains=f'"id": {batch_id}'
-            )
-        elif batch_number:
-            po_filter &= Q(materials_info__icontains=batch_number)
-        else:
-            po_filter &= Q(materials_info__icontains=f'"id": {batch_id}')
-
-        affected_pos = []
-        seen_po_ids = set()
-        active_pos = (
-            ProductionOrder.objects.filter(po_filter)
-            .only("id", "order_number", "materials_info")
-            .order_by("-id")
-        )
-        for po in active_pos:
-            mat_list = po.materials_info if isinstance(po.materials_info, list) else []
-            found = False
-            for mat_item in mat_list:
-                if not isinstance(mat_item, dict):
-                    continue
-                for b_item in mat_item.get("batches") or []:
-                    if is_matched_batch(b_item):
-                        found = True
-                        break
-                if found:
-                    break
-            if found and po.id not in seen_po_ids:
-                seen_po_ids.add(po.id)
-                affected_pos.append((po.id, po.order_number))
+        usage = probe_batch.get_active_usage(include_tuple=True)
 
         return Response(
             {
-                "batch_number": batch_number,
-                "has_active_usage": bool(affected_mrps or affected_pos),
-                "affected_mrps": affected_mrps,
-                "affected_production_orders": affected_pos,
+                "batch_number": batch_number
+                or (target_batch.batch_number if target_batch else ""),
+                "has_active_usage": usage["has_active_usage"],
+                "affected_mrps": usage["affected_mrps"],
+                "affected_production_orders": usage["affected_production_orders"],
             },
             status=status.HTTP_200_OK,
         )
@@ -2234,89 +2167,17 @@ class BatchInventoryViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
             )
 
         try:
-            # 1. 優先鎖定目標批號列，避免併發 race condition
             batch = BatchInventory.objects.select_for_update().get(pk=target_batch.pk)
-            b_num = str(batch.batch_number or "").strip()
-            b_id = str(batch.id)
+            usage = batch.get_active_usage(include_tuple=False)
 
-            def is_matched_batch(b_item):
-                if not isinstance(b_item, dict):
-                    return False
-                same_num = bool(
-                    b_num and str(b_item.get("batch_number") or "").strip() == b_num
-                )
-                same_id = str(b_item.get("id") or "") == b_id
-                if not (same_num or same_id):
-                    return False
-                try:
-                    used_qty = Decimal(str(b_item.get("used") or "0") or "0")
-                except (InvalidOperation, ValueError, TypeError):
-                    used_qty = Decimal(0)
-                return used_qty > 0
-
-            # 2. 依固定順序查詢受影響的 pending MRP 與未完工且啟用中的 ProductionOrder
-            mrp_filter = Q(is_active=True, status="pending") & (
-                Q(batch_inventory_info__icontains=b_num)
-                | Q(batch_inventory_info__icontains=f'"id": {b_id}')
-            )
-            affected_mrps = []
-            pending_mrps = (
-                MaterialRequirementPlan.objects.filter(mrp_filter)
-                .only("id", "mrp_id", "batch_inventory_info")
-                .order_by("id")
-            )
-            for mrp in pending_mrps:
-                info_list = (
-                    mrp.batch_inventory_info
-                    if isinstance(mrp.batch_inventory_info, list)
-                    else []
-                )
-                found = False
-                for mat_item in info_list:
-                    if not isinstance(mat_item, dict):
-                        continue
-                    for b_item in mat_item.get("batches") or []:
-                        if is_matched_batch(b_item):
-                            found = True
-                            break
-                    if found:
-                        break
-                if found and mrp.mrp_id not in affected_mrps:
-                    affected_mrps.append(mrp.mrp_id)
-
-            po_filter = Q(is_active=True, is_completed=False) & (
-                Q(materials_info__icontains=b_num)
-                | Q(materials_info__icontains=f'"id": {b_id}')
-            )
-            affected_pos = []
-            active_pos = (
-                ProductionOrder.objects.filter(po_filter)
-                .only("id", "order_number", "materials_info")
-                .order_by("id")
-            )
-            for po in active_pos:
-                mat_list = (
-                    po.materials_info if isinstance(po.materials_info, list) else []
-                )
-                found = False
-                for mat_item in mat_list:
-                    if not isinstance(mat_item, dict):
-                        continue
-                    for b_item in mat_item.get("batches") or []:
-                        if is_matched_batch(b_item):
-                            found = True
-                            break
-                    if found:
-                        break
-                if found and po.order_number not in affected_pos:
-                    affected_pos.append(po.order_number)
-
-            if affected_mrps or affected_pos:
+            if usage["has_active_usage"]:
                 return Response(
                     {
                         "error": "此批號目前仍有使用中的 MRP 或未完工生產單，無法執行處置",
-                        "affected_mrps": affected_mrps,
-                        "affected_production_orders": affected_pos,
+                        "affected_mrps": usage["affected_mrps"],
+                        "affected_production_orders": usage[
+                            "affected_production_orders"
+                        ],
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
@@ -4191,13 +4052,12 @@ class AccountingReportViewSet(viewsets.ViewSet):
     def ap_report(self, request):
         """
         應付帳款 (Accounts Payable) 對帳查詢
-        以 PurchaseRequisitionItem (已入庫請購單) 為基礎，依據時間區間動態加總。
+        以 PurchaseRequisitionItem (已入庫請購單) 為基礎，依據時間區間動態加總，並彙整關聯批號的退貨/折讓金額。
         """
         start_date = request.query_params.get("start_date")
         end_date = request.query_params.get("end_date")
-        provider_id = request.query_params.get("provider_id")  # 可選：依供應商過濾
+        provider_id = request.query_params.get("provider_id")
 
-        # 只抓已入庫且有效的請購單明細
         queryset = (
             PurchaseRequisitionItem.objects.filter(
                 is_active=True,
@@ -4205,6 +4065,7 @@ class AccountingReportViewSet(viewsets.ViewSet):
                 requisition__is_active=True,
             )
             .select_related("material_provider", "material", "requisition")
+            .prefetch_related("generated_batches")
             .order_by("requisition__request_date")
         )
 
@@ -4216,6 +4077,8 @@ class AccountingReportViewSet(viewsets.ViewSet):
             queryset = queryset.filter(material_provider_id=provider_id)
 
         ap_data = {}
+        seen_batch_ids_by_provider = {}
+
         for item in queryset:
             p_id = item.material_provider.id if item.material_provider else "UNKNOWN"
             p_name = (
@@ -4227,21 +4090,30 @@ class AccountingReportViewSet(viewsets.ViewSet):
                     "provider_id": p_id,
                     "provider_name": p_name,
                     "grand_total": 0.0,
+                    "return_amount": 0.0,
+                    "net_grand_total": 0.0,
                     "items": [],
                 }
+                seen_batch_ids_by_provider[p_id] = set()
 
-            # 應付金額 = 實際數量 * 採購單價
             qty = float(item.quantity or 0)
             price = float(item.purchased_price or 0)
             item_total = qty * price
 
             ap_data[p_id]["grand_total"] += item_total
 
+            for b in item.generated_batches.all():
+                if not b.is_active or b.id in seen_batch_ids_by_provider[p_id]:
+                    continue
+                seen_batch_ids_by_provider[p_id].add(b.id)
+                ap_data[p_id]["return_amount"] += float(b.return_amount or 0)
+
             ap_data[p_id]["items"].append(
                 {
                     "item_id": item.id,
                     "requisition_id": item.requisition.id,
                     "request_date": item.requisition.request_date,
+                    "material_id": item.material_id,
                     "material_name": item.material.name,
                     "quantity": qty,
                     "purchased_price": price,
@@ -4249,6 +4121,9 @@ class AccountingReportViewSet(viewsets.ViewSet):
                     "remark": item.remark or "",
                 }
             )
+
+        for row in ap_data.values():
+            row["net_grand_total"] = max(row["grand_total"] - row["return_amount"], 0.0)
 
         return Response(list(ap_data.values()), status=status.HTTP_200_OK)
 
@@ -4258,7 +4133,7 @@ class AccountingReportViewSet(viewsets.ViewSet):
         """
         應付貨款退貨／折讓異動：
         - 手動指定批號 (batch_id)、異動類型 (RETURN / ALLOWANCE)、退回貨量 (return_qty)、金額 (return_amount)
-        - 透過 select_for_update 鎖定批號並扣減 remaining_qty，記錄 return_type 與可選 disposal_type，寫入批號異動紀錄
+        - 透過 select_for_update 鎖定批號，依「目標扣減量 - 歷史已扣減量 (batch.return_qty)」做差額調整，並持久化寫入 DB
         """
         user = request.user if request.user and request.user.is_authenticated else None
         if not user:
@@ -4283,6 +4158,8 @@ class AccountingReportViewSet(viewsets.ViewSet):
         disposal_type = None
         if disposal_type_raw is not None and str(disposal_type_raw).strip() != "":
             disposal_type = str(disposal_type_raw).upper().strip()
+            if disposal_type == "NONE_ACTION":
+                disposal_type = "NONE"
             if disposal_type not in valid_disposals:
                 return Response(
                     {"error": "無效的處置狀態"},
@@ -4296,7 +4173,7 @@ class AccountingReportViewSet(viewsets.ViewSet):
             )
 
         try:
-            qty = Decimal(str(return_qty_raw if return_qty_raw != "" else 0))
+            target_qty = Decimal(str(return_qty_raw if return_qty_raw != "" else 0))
             amt = Decimal(str(return_amount_raw if return_amount_raw != "" else 0))
         except (InvalidOperation, ValueError, TypeError):
             return Response(
@@ -4304,15 +4181,9 @@ class AccountingReportViewSet(viewsets.ViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if qty < 0 or amt < 0:
+        if target_qty < 0 or amt < 0:
             return Response(
                 {"error": "數量與金額不得為負數"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if movement_type == "RETURN" and qty <= 0:
-            return Response(
-                {"error": "退貨異動必須輸入大於 0 的退回貨量"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -4321,19 +4192,53 @@ class AccountingReportViewSet(viewsets.ViewSet):
             batch = BatchInventory.objects.select_for_update().get(
                 id=int(batch_id), is_active=True
             )
-            update_fields = ["return_type"]
-            batch.return_type = movement_type
+            usage = batch.get_active_usage(include_tuple=False)
+            if usage["has_active_usage"]:
+                return Response(
+                    {
+                        "error": f"批號 {batch.batch_number} 目前仍有使用中的單據，禁止執行退貨、折讓或任何批號處置",
+                        "affected_mrps": usage["affected_mrps"],
+                        "affected_production_orders": usage[
+                            "affected_production_orders"
+                        ],
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-            if qty > 0:
-                if batch.remaining_qty < qty:
+            prev_return_type = batch.return_type
+            has_prior_movement = bool(prev_return_type) or (
+                bool(batch.disposal_type) and batch.disposal_type != "NONE"
+            )
+
+            already_deducted = batch.return_qty or Decimal("0.0000")
+            effective_target_qty = (
+                already_deducted
+                if (has_prior_movement and target_qty == 0 and already_deducted > 0)
+                else target_qty
+            )
+
+            qty_delta = effective_target_qty - already_deducted
+            update_fields = ["return_type", "return_qty", "return_amount"]
+
+            if qty_delta > 0:
+                if batch.remaining_qty < qty_delta:
                     return Response(
                         {
-                            "error": f"批號 {batch.batch_number} 剩餘庫存不足（剩餘 {batch.remaining_qty}，欲扣 {qty}）"
+                            "error": f"批號 {batch.batch_number} 剩餘庫存不足（剩餘 {batch.remaining_qty}，欲扣 {qty_delta}）"
                         },
                         status=status.HTTP_400_BAD_REQUEST,
                     )
-                batch.remaining_qty -= qty
+                batch.remaining_qty -= qty_delta
                 update_fields.append("remaining_qty")
+            elif qty_delta < 0:
+                batch.remaining_qty = min(
+                    batch.original_qty, batch.remaining_qty + abs(qty_delta)
+                )
+                update_fields.append("remaining_qty")
+
+            batch.return_type = movement_type
+            batch.return_qty = effective_target_qty
+            batch.return_amount = amt
 
             if disposal_type:
                 batch.disposal_type = disposal_type
@@ -4347,7 +4252,7 @@ class AccountingReportViewSet(viewsets.ViewSet):
             )
             log_detail = (
                 f"{full_username} 對批號 {batch.batch_number} 執行應付{type_label}"
-                f"（日期: {parsed_date}，扣減貨量: {qty}，金額: ${amt}，原因: {detail or '無'}）"
+                f"（日期: {parsed_date}，累計扣減貨量: {effective_target_qty}，本次庫存變動: {qty_delta}，金額: ${amt}，原因: {detail or '無'}）"
             )
             BatchInventoryLog.objects.create(
                 batch_inventory=batch,
@@ -4364,8 +4269,8 @@ class AccountingReportViewSet(viewsets.ViewSet):
                     "return_type": batch.return_type,
                     "disposal_type": batch.disposal_type,
                     "movement_type": movement_type,
-                    "return_qty": float(qty),
-                    "return_amount": float(amt),
+                    "return_qty": float(batch.return_qty),
+                    "return_amount": float(batch.return_amount),
                     "movement_date": parsed_date.strftime("%Y-%m-%d"),
                     "detail": detail,
                 },
