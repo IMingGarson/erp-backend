@@ -3753,7 +3753,8 @@ class AccountingReportViewSet(viewsets.ViewSet):
         1. 月份歸屬規則：無 return_type 時看 delivery_notes.created_at（本地時區 YYYY-MM）；
            有 return_type 時看 return_date（缺省則退回 created_at 本地日期）。
         2. 銷貨單第一列保留原始金額/小計/總計（original_total_amount / original_tax_amount /
-           original_grand_total），異動另以獨立欄位與 movement_groups 呈現。
+           original_grand_total），異動資訊保留 DB 原值並以 is_movement_in_current_period
+           標記是否落在目前查詢區間；跨月異動不影響當月金額計算。
         3. 同月份內若有相同單據（note_id / note_number）的異動，會排在一起方便檢視。
         """
         start_date = request.query_params.get("start_date")
@@ -3847,7 +3848,7 @@ class AccountingReportViewSet(viewsets.ViewSet):
             eff_date_str = _get_effective_date_str(note)
             group_key = _get_group_month(note)
 
-            # 判斷該單據的異動是否發生在「目前查詢區間」內；若為隔月異動，當月不將其視為當月異常
+            # 判斷該單據的異動是否發生在「目前查詢區間」內
             is_movement_in_current_period = bool(note.return_type)
             if is_movement_in_current_period:
                 if start_date and eff_date_str and eff_date_str < start_date:
@@ -3855,23 +3856,14 @@ class AccountingReportViewSet(viewsets.ViewSet):
                 if end_date and eff_date_str and eff_date_str > end_date:
                     is_movement_in_current_period = False
 
-            effective_return_type = (
-                note.return_type if is_movement_in_current_period else None
-            )
-            effective_return_amount = (
-                float(note.return_amount or 0) if is_movement_in_current_period else 0.0
-            )
-            effective_return_qty = (
-                float(note.return_qty or 0) if is_movement_in_current_period else 0.0
-            )
-            effective_return_items = (
-                note.return_items if is_movement_in_current_period else []
-            )
-            effective_return_detail = (
-                note.return_detail if is_movement_in_current_period else ""
-            )
+            # 保留 DB 真實值，不抹成 null / 空值
+            effective_return_type = note.return_type
+            effective_return_amount = float(note.return_amount or 0)
+            effective_return_qty = float(note.return_qty or 0)
+            effective_return_items = note.return_items or []
+            effective_return_detail = note.return_detail or ""
             effective_return_date = (
-                eff_date_str if is_movement_in_current_period else None
+                note.return_date.strftime("%Y-%m-%d") if note.return_date else None
             )
 
             note_status = (
@@ -3898,8 +3890,9 @@ class AccountingReportViewSet(viewsets.ViewSet):
             orig_tax_amt = float(note.tax_amount or 0)
             orig_grand_total = float(note.grand_total or 0)
 
-            total_amt = orig_total_amt if effective_return_type is None else 0.0
-            tax_amt = orig_tax_amt if effective_return_type is None else 0.0
+            # 金額統計僅受「當期內」的異動影響，跨月異動不影響當月金額
+            total_amt = orig_total_amt if not is_movement_in_current_period else 0.0
+            tax_amt = orig_tax_amt if not is_movement_in_current_period else 0.0
 
             if is_movement_in_current_period:
                 net_grand_total = float(note.net_grand_total)
@@ -3961,6 +3954,7 @@ class AccountingReportViewSet(viewsets.ViewSet):
                     "return_items": effective_return_items,
                     "return_detail": effective_return_detail,
                     "return_date": effective_return_date,
+                    "is_movement_in_current_period": is_movement_in_current_period,
                 }
             )
 
@@ -4052,7 +4046,8 @@ class AccountingReportViewSet(viewsets.ViewSet):
     def ap_report(self, request):
         """
         應付帳款 (Accounts Payable) 對帳查詢
-        以 PurchaseRequisitionItem (已入庫請購單) 為基礎，依據時間區間動態加總，並彙整關聯批號的退貨/折讓金額。
+        以 PurchaseRequisitionItem (已入庫請購單) 為基礎，依據時間區間動態加總，
+        並帶出每筆明細對應的批號 (batch_numbers) 與彙整關聯批號的退貨/折讓金額。
         """
         start_date = request.query_params.get("start_date")
         end_date = request.query_params.get("end_date")
@@ -4092,6 +4087,7 @@ class AccountingReportViewSet(viewsets.ViewSet):
                     "grand_total": 0.0,
                     "return_amount": 0.0,
                     "net_grand_total": 0.0,
+                    "batch_numbers": [],
                     "items": [],
                 }
                 seen_batch_ids_by_provider[p_id] = set()
@@ -4102,11 +4098,37 @@ class AccountingReportViewSet(viewsets.ViewSet):
 
             ap_data[p_id]["grand_total"] += item_total
 
+            item_batch_numbers = []
+            item_batches = []
+            seen_item_batch_nums = set()
+
             for b in item.generated_batches.all():
-                if not b.is_active or b.id in seen_batch_ids_by_provider[p_id]:
+                if not b.is_active:
                     continue
-                seen_batch_ids_by_provider[p_id].add(b.id)
-                ap_data[p_id]["return_amount"] += float(b.return_amount or 0)
+
+                b_num = (b.batch_number or "").strip()
+                if b_num and b_num not in seen_item_batch_nums:
+                    seen_item_batch_nums.add(b_num)
+                    item_batch_numbers.append(b_num)
+                if b_num and b_num not in ap_data[p_id]["batch_numbers"]:
+                    ap_data[p_id]["batch_numbers"].append(b_num)
+
+                b_ret_amt = float(b.return_amount or 0)
+                item_batches.append(
+                    {
+                        "id": b.id,
+                        "batch_number": b.batch_number,
+                        "return_type": b.return_type,
+                        "return_qty": float(b.return_qty or 0),
+                        "return_amount": b_ret_amt,
+                        "original_qty": float(b.original_qty or 0),
+                        "remaining_qty": float(b.remaining_qty or 0),
+                    }
+                )
+
+                if b.id not in seen_batch_ids_by_provider[p_id]:
+                    seen_batch_ids_by_provider[p_id].add(b.id)
+                    ap_data[p_id]["return_amount"] += b_ret_amt
 
             ap_data[p_id]["items"].append(
                 {
@@ -4118,6 +4140,8 @@ class AccountingReportViewSet(viewsets.ViewSet):
                     "quantity": qty,
                     "purchased_price": price,
                     "item_total": item_total,
+                    "batch_numbers": item_batch_numbers,
+                    "batches": item_batches,
                     "remark": item.remark or "",
                 }
             )
