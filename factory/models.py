@@ -2455,3 +2455,68 @@ class MaterialShortageItem(models.Model):
 
     def __str__(self):
         return f"{self.shortage_list_id} - {self.material.name} (缺 {self.shortage_qty} {self.unit})"
+
+
+class ProductionOrderMergeGroup(models.Model):
+    id = models.AutoField(primary_key=True)
+    is_active = models.BooleanField(
+        default=True, db_index=True, verbose_name="是否啟用"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "production_order_merge_groups"
+        verbose_name = "生產單群組"
+
+    def __str__(self):
+        return f"MergeGroup #{self.id}"
+
+
+class ProductionOrderMergeMember(models.Model):
+    """生產單合併群組成員關聯表"""
+
+    id = models.AutoField(primary_key=True)
+    group = models.ForeignKey(
+        ProductionOrderMergeGroup,
+        on_delete=models.DO_NOTHING,
+        related_name="members",
+        verbose_name="合併群組ID",
+    )
+    production_order = models.ForeignKey(
+        ProductionOrder,
+        on_delete=models.DO_NOTHING,
+        related_name="merge_memberships",
+        verbose_name="生產單",
+    )
+    is_active = models.BooleanField(
+        default=True, db_index=True, verbose_name="是否啟用"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "production_order_merge_members"
+        verbose_name = "合併生產單內容"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["group", "production_order"],
+                name="unique_merge_group_production_order",
+            )
+        ]
+
+    def __str__(self):
+        return f"Group #{self.group_id} - PO #{self.production_order_id}"
+
+
+class ProductionOrderMergeGroupLog(models.Model):
+    id = models.AutoField(primary_key=True)
+    merge_group = models.ForeignKey(
+        ProductionOrderMergeGroup,
+        related_name="logs",
+        on_delete=models.DO_NOTHING,
+    )
+    user = models.ForeignKey(User, on_delete=models.DO_NOTHING)
+    action_detail = models.TextField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "production_order_merge_group_logs"

@@ -61,6 +61,9 @@ from .models import (
     PaymentWriteOff,
     ProductionLog,
     ProductionOrder,
+    ProductionOrderMergeGroup,
+    ProductionOrderMergeGroupLog,
+    ProductionOrderMergeMember,
     ProductPackageOrderRelation,
     ProductPackageOrderRelationLog,
     ProductProfile,
@@ -92,6 +95,7 @@ from .serializers import (
     NutritionSnapshotSerializer,
     PackageOrderSerializer,
     PaymentRecordSerializer,
+    ProductionOrderMergeGroupSerializer,
     ProductionOrderSerializer,
     ProductPackageOrderRelationSerializer,
     ProductProfileSerializer,
@@ -110,6 +114,7 @@ class CRUDAuditMixin:
         MaterialRequirementPlan: (MaterialRequirementPlanLog, "mrp_plan"),
         BatchInventory: (BatchInventoryLog, "batch_inventory"),
         ProductionOrder: (ProductionLog, "production_order"),
+        ProductionOrderMergeGroup: (ProductionOrderMergeGroupLog, "merge_group"),
         PurchaseRequisition: (PurchaseRequisitionLog, "purchase_requisition"),
         DeliveryNote: (DeliveryNoteLog, "delivery_notes"),
         CustomerOrder: (CustomerOrderLog, "customer_order"),
@@ -121,6 +126,30 @@ class CRUDAuditMixin:
         ProductPackageOrderRelation: (ProductPackageOrderRelationLog, "relation"),
         PurchaseInvoice: (PurchaseInvoiceLog, "invoice"),
     }
+
+    def _format_user_name(self, user):
+        return f"{user.last_name}{user.first_name}".strip() or user.username
+
+    def record_merge_audit(self, user, group, orders, action, extra_note=""):
+        full_username = self._format_user_name(user)
+        order_list = list(orders or [])
+        order_numbers = ", ".join(o.order_number or f"#{o.id}" for o in order_list)
+        suffix = f"（{extra_note}）" if extra_note else ""
+
+        action_map = {
+            "MERGE": f"{full_username} 建立了合併單 #{group.id}，納入生產單：{order_numbers}{suffix}",
+            "ADD_MEMBER": f"{full_username} 將生產單 {order_numbers} 加入合併單 #{group.id}{suffix}",
+            "REMOVE_MEMBER": f"{full_username} 從 #{group.id} 移除生產單：{order_numbers}{suffix}",
+            "DISSOLVE": f"{full_username} 刪除 #{group.id}（原成員：{order_numbers}）{suffix}",
+        }
+        detail = action_map.get(
+            action,
+            f"{full_username} 更新了合併群組 #{group.id}（成員：{order_numbers}）{suffix}",
+        )
+
+        self._record_db_log(group, user, detail)
+        for po in order_list:
+            self._record_db_log(po, user, detail)
 
     def get_valid_user(self):
         """獲取並驗證當前使用者"""
@@ -161,7 +190,7 @@ class CRUDAuditMixin:
 
     def perform_create(self, serializer):
         user = self.get_valid_user()
-        full_username = f"{user.last_name}{user.first_name}"
+        full_username = self._format_user_name(user)
 
         save_kwargs = {}
         if hasattr(serializer.Meta.model, "created_by"):
@@ -220,7 +249,7 @@ class CRUDAuditMixin:
     def perform_update(self, serializer):
         user = self.get_valid_user()
         old_instance = serializer.instance
-        full_username = f"{user.last_name}{user.first_name}"
+        full_username = self._format_user_name(user)
 
         changes = []
         for field_name, new_val in serializer.validated_data.items():
@@ -269,7 +298,7 @@ class CRUDAuditMixin:
 
     def perform_destroy(self, instance):
         user = self.get_valid_user()
-        full_username = f"{user.last_name}{user.first_name}"
+        full_username = self._format_user_name(user)
         model_name = instance.__class__.__name__
         action_detail = ""
 
@@ -410,6 +439,297 @@ class ProductionOrderViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
             .order_by("-created_at")
             .select_related("product", "created_by")
             .prefetch_related(active_snapshots_prefetch)
+        )
+
+    def _extract_batch_usage_map(self, materials_info):
+        """將 materials_info 彙整成 { (batch_id_or_num, material_code): Decimal(used) }"""
+        usage_map = {}
+        if not isinstance(materials_info, list):
+            return usage_map
+
+        for mat in materials_info:
+            if not isinstance(mat, dict):
+                continue
+            mat_code = str(mat.get("code") or "").strip()
+            for b in mat.get("batches") or []:
+                if not isinstance(b, dict):
+                    continue
+                used_raw = b.get("used", "")
+                if used_raw in [None, ""]:
+                    continue
+                try:
+                    used_qty = Decimal(str(used_raw))
+                except (InvalidOperation, ValueError, TypeError):
+                    continue
+                if used_qty <= 0:
+                    continue
+
+                b_id = b.get("id")
+                b_num = str(b.get("batch_number") or "").strip()
+                key = (f"id:{b_id}" if b_id else f"num:{b_num}", mat_code)
+                if key[0] in {"id:None", "num:"}:
+                    continue
+                usage_map[key] = usage_map.get(key, Decimal("0.0000")) + used_qty
+        return usage_map
+
+    def _lock_batch_inventory(self, batch_key, mat_code):
+        key_kind, key_val = batch_key
+        if key_kind == "id":
+            return (
+                BatchInventory.objects.select_for_update()
+                .filter(id=int(key_val), is_active=True)
+                .first()
+            )
+        qs = BatchInventory.objects.select_for_update().filter(
+            batch_number=key_val, is_active=True
+        )
+        if mat_code:
+            qs = qs.filter(material__code=mat_code)
+        return qs.first()
+
+    @action(detail=False, methods=["post"], url_path="merge")
+    @transaction.atomic
+    def merge_orders(self, request):
+        """將多張同 PRODUCT 的生產單綁定到同一個合併群組"""
+        user = self.get_valid_user()
+        raw_ids = request.data.get("production_order_ids") or []
+        if not isinstance(raw_ids, list) or len(raw_ids) < 2:
+            raise ValidationError("併單至少需要選擇兩張生產單。")
+
+        order_ids = []
+        for raw_id in raw_ids:
+            try:
+                order_ids.append(int(raw_id))
+            except (ValueError, TypeError):
+                raise ValidationError(f"無效的生產單 ID：{raw_id}")
+
+        orders = list(
+            ProductionOrder.objects.select_for_update()
+            .select_related("product")
+            .filter(id__in=order_ids, is_active=True)
+        )
+        if len(orders) != len(set(order_ids)):
+            raise ValidationError("部分生產單不存在或已停用，無法併單。")
+
+        product_ids = {o.product_id for o in orders}
+        if len(product_ids) > 1:
+            raise ValidationError("併單只能選擇相同產品的生產單。")
+
+        for o in orders:
+            if not o.product or o.product.type != "PRODUCT":
+                raise ValidationError(
+                    f"生產單 {o.order_number} 的產品類型不是 PRODUCT，無法併單。"
+                )
+
+        # 若已有成員落在某個啟用群組，沿用該群組並補齊其餘成員
+        existing_member = (
+            ProductionOrderMergeMember.objects.select_related("group")
+            .filter(
+                production_order_id__in=order_ids,
+                is_active=True,
+                group__is_active=True,
+            )
+            .first()
+        )
+        group = (
+            existing_member.group
+            if existing_member
+            else ProductionOrderMergeGroup.objects.create(is_active=True)
+        )
+
+        existing_map = {
+            m.production_order_id: m
+            for m in ProductionOrderMergeMember.objects.filter(
+                group=group, production_order_id__in=order_ids
+            )
+        }
+        for order in orders:
+            member = existing_map.get(order.id)
+            if member:
+                if not member.is_active:
+                    member.is_active = True
+                    member.save(update_fields=["is_active"])
+            else:
+                ProductionOrderMergeMember.objects.create(
+                    group=group, production_order=order, is_active=True
+                )
+
+        full_username = f"{user.last_name}{user.first_name}".strip() or user.username
+        merged_numbers = ", ".join(o.order_number or f"#{o.id}" for o in orders)
+        for order in orders:
+            self._record_db_log(
+                order,
+                user,
+                f"{full_username} 將生產單 {order.order_number} 加入合併群組 #{group.id}（成員：{merged_numbers}）",
+            )
+
+        group = (
+            ProductionOrderMergeGroup.objects.prefetch_related(
+                "members__production_order__product"
+            )
+            .filter(pk=group.pk)
+            .first()
+        )
+        return Response(
+            ProductionOrderMergeGroupSerializer(group).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        user = self.get_valid_user()
+        instance = ProductionOrder.objects.select_for_update().get(
+            pk=serializer.instance.pk
+        )
+        old_materials = instance.materials_info or []
+        old_target_qty = instance.target_qty or Decimal("0.0000")
+
+        super().perform_update(serializer)
+        updated = serializer.instance
+
+        new_materials = updated.materials_info or []
+        new_target_qty = updated.target_qty or Decimal("0.0000")
+
+        # 1. 依 materials_info 批號用量 diff 調整原料庫存
+        old_usage = self._extract_batch_usage_map(old_materials)
+        new_usage = self._extract_batch_usage_map(new_materials)
+        all_keys = set(old_usage.keys()) | set(new_usage.keys())
+
+        for key in all_keys:
+            _, mat_code = key
+            delta = new_usage.get(key, Decimal("0.0000")) - old_usage.get(
+                key, Decimal("0.0000")
+            )
+            if delta == 0:
+                continue
+
+            batch_inv = self._lock_batch_inventory(key, mat_code)
+            if not batch_inv:
+                raise ValidationError(
+                    f"找不到批號庫存（物料：{mat_code}），無法更新用量。"
+                )
+
+            if delta > 0:
+                if batch_inv.remaining_qty < delta:
+                    raise ValidationError(
+                        f"批號 {batch_inv.batch_number} 庫存不足（剩餘 {batch_inv.remaining_qty}，需補扣 {delta}）。"
+                    )
+                batch_inv.remaining_qty -= delta
+            else:
+                batch_inv.remaining_qty += abs(delta)
+
+            batch_inv.save(update_fields=["remaining_qty"])
+
+        # 2. 若預計產量變動，同步該單產生的成品／半成品批號庫存
+        qty_delta = new_target_qty - old_target_qty
+        if qty_delta != 0 and updated.order_number:
+            prod_batch = (
+                BatchInventory.objects.select_for_update()
+                .filter(
+                    material=updated.product,
+                    batch_number=updated.order_number,
+                    is_active=True,
+                )
+                .first()
+            )
+            if prod_batch:
+                next_remaining = prod_batch.remaining_qty + qty_delta
+                if next_remaining < 0:
+                    raise ValidationError(
+                        f"批號 {prod_batch.batch_number} 已被出貨消耗，無法將產量縮減至 {new_target_qty}。"
+                    )
+                prod_batch.original_qty = max(
+                    prod_batch.original_qty + qty_delta, Decimal("0.0000")
+                )
+                prod_batch.remaining_qty = next_remaining
+                prod_batch.save(update_fields=["original_qty", "remaining_qty"])
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        user = self.get_valid_user()
+        full_username = f"{user.last_name}{user.first_name}".strip() or user.username
+
+        root_order = ProductionOrder.objects.select_for_update().get(pk=instance.pk)
+        child_orders = list(
+            ProductionOrder.objects.select_for_update().filter(
+                parent_id=root_order.order_number, is_active=True
+            )
+        )
+        target_orders = [root_order] + child_orders
+
+        # 1. 若已有啟用中的銷貨單，禁止刪除
+        for po in target_orders:
+            if po.delivery_notes.filter(is_active=True).exists():
+                raise ValidationError(
+                    f"生產單 {po.order_number} 已有啟用中的銷貨單，請先作廢銷貨單再刪除。"
+                )
+
+        # 2. 回沖原料批號庫存
+        for po in target_orders:
+            usage_map = self._extract_batch_usage_map(po.materials_info)
+            for key, used_qty in usage_map.items():
+                _, mat_code = key
+                batch_inv = self._lock_batch_inventory(key, mat_code)
+                if batch_inv:
+                    batch_inv.remaining_qty += used_qty
+                    batch_inv.save(update_fields=["remaining_qty"])
+
+        # 3. 回收該單產生的成品／半成品批號庫存
+        for po in target_orders:
+            if not po.order_number:
+                continue
+            produced_batch = (
+                BatchInventory.objects.select_for_update()
+                .filter(
+                    material=po.product,
+                    batch_number=po.order_number,
+                    is_active=True,
+                )
+                .first()
+            )
+            if produced_batch:
+                consumed_qty = (
+                    produced_batch.original_qty - produced_batch.remaining_qty
+                )
+                if consumed_qty > 0:
+                    raise ValidationError(
+                        f"批號 {produced_batch.batch_number} 已有 {consumed_qty} 庫存被下游使用，無法刪除生產單。"
+                    )
+                produced_batch.remaining_qty = Decimal("0.0000")
+                produced_batch.is_active = False
+                produced_batch.save(update_fields=["remaining_qty", "is_active"])
+
+        # 4. 軟刪生產單與子單
+        for po in target_orders:
+            po.is_active = False
+            po.save(update_fields=["is_active"])
+
+        # 5. 更新合併群組 relation：停用該單成員；若群組剩餘有效成員 < 2 則停用群組
+        affected_group_ids = list(
+            ProductionOrderMergeMember.objects.filter(
+                production_order_id__in=[o.id for o in target_orders],
+                is_active=True,
+            ).values_list("group_id", flat=True)
+        )
+        if affected_group_ids:
+            ProductionOrderMergeMember.objects.filter(
+                production_order_id__in=[o.id for o in target_orders],
+                is_active=True,
+            ).update(is_active=False)
+
+            for g_id in set(affected_group_ids):
+                remaining_count = ProductionOrderMergeMember.objects.filter(
+                    group_id=g_id, is_active=True
+                ).count()
+                if remaining_count < 2:
+                    ProductionOrderMergeGroup.objects.filter(pk=g_id).update(
+                        is_active=False
+                    )
+
+        self._record_db_log(
+            root_order,
+            user,
+            f"{full_username} 刪除了生產單 #{root_order.order_number}（含 {len(child_orders)} 張子單）並回沖批號庫存",
         )
 
     @action(detail=False, methods=["get"], url_path="progress_report")
@@ -4854,3 +5174,206 @@ class MaterialShortageListViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
                 {"error": f"建立物料請購單失敗：{exc!s}"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+
+class ProductionOrderMergeGroupViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
+    """生產單合併群組 ViewSet（查詢、新增/移除成員、解散群組與稽核 Log）"""
+
+    serializer_class = ProductionOrderMergeGroupSerializer
+
+    def get_permissions(self):
+        return [IsAuthenticated()]
+
+    def get_queryset(self):
+        active_members_prefetch = Prefetch(
+            "members",
+            queryset=ProductionOrderMergeMember.objects.filter(
+                is_active=True
+            ).select_related("production_order", "production_order__product"),
+        )
+        return (
+            ProductionOrderMergeGroup.objects.filter(is_active=True)
+            .prefetch_related(active_members_prefetch)
+            .order_by("-id")
+        )
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        user = self.get_valid_user()
+        group = serializer.save()
+
+        orders = [
+            m.production_order
+            for m in group.members.filter(is_active=True).select_related(
+                "production_order"
+            )
+            if m.production_order
+        ]
+        self.record_merge_audit(user, group, orders, "MERGE")
+
+    @action(detail=True, methods=["post"], url_path="add_members")
+    @transaction.atomic
+    def add_members(self, request, pk=None):
+        """將同 PRODUCT 的生產單加入既有合併群組"""
+        user = self.get_valid_user()
+        group = ProductionOrderMergeGroup.objects.select_for_update().get(
+            pk=self.get_object().pk, is_active=True
+        )
+
+        raw_ids = request.data.get("production_order_ids") or []
+        if not isinstance(raw_ids, list) or not raw_ids:
+            raise ValidationError("請提供要加入的 production_order_ids。")
+
+        try:
+            order_ids = [int(x) for x in raw_ids]
+        except (ValueError, TypeError):
+            raise ValidationError("production_order_ids 格式錯誤。")
+
+        orders = list(
+            ProductionOrder.objects.select_for_update()
+            .select_related("product")
+            .filter(id__in=order_ids, is_active=True)
+        )
+        if len(orders) != len(set(order_ids)):
+            raise ValidationError("部分生產單不存在或已停用。")
+
+        existing_members = list(
+            group.members.filter(is_active=True).select_related("production_order")
+        )
+        existing_product_ids = {
+            m.production_order.product_id
+            for m in existing_members
+            if m.production_order
+        }
+        incoming_product_ids = {o.product_id for o in orders}
+
+        if len(incoming_product_ids) > 1 or (
+            existing_product_ids and incoming_product_ids != existing_product_ids
+        ):
+            raise ValidationError("只能加入相同產品的生產單。")
+
+        for o in orders:
+            if not o.product or o.product.type != "PRODUCT":
+                raise ValidationError(
+                    f"生產單 {o.order_number} 的產品類型不是 PRODUCT，無法併單。"
+                )
+
+        existing_map = {
+            m.production_order_id: m
+            for m in ProductionOrderMergeMember.objects.filter(
+                group=group, production_order_id__in=order_ids
+            )
+        }
+        added_orders = []
+        for order in orders:
+            member = existing_map.get(order.id)
+            if member:
+                if not member.is_active:
+                    member.is_active = True
+                    member.save(update_fields=["is_active"])
+                    added_orders.append(order)
+            else:
+                ProductionOrderMergeMember.objects.create(
+                    group=group, production_order=order, is_active=True
+                )
+                added_orders.append(order)
+
+        if added_orders:
+            self.record_merge_audit(user, group, added_orders, "ADD_MEMBER")
+
+        refreshed = self.get_queryset().filter(pk=group.pk).first() or group
+        return Response(
+            ProductionOrderMergeGroupSerializer(refreshed).data,
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=["post"], url_path="remove_member")
+    @transaction.atomic
+    def remove_member(self, request, pk=None):
+        """從合併群組移除單一生產單；若剩餘有效成員 < 2 則自動解散群組"""
+        user = self.get_valid_user()
+        group = ProductionOrderMergeGroup.objects.select_for_update().get(
+            pk=self.get_object().pk, is_active=True
+        )
+
+        raw_po_id = request.data.get("production_order_id")
+        if raw_po_id in [None, ""]:
+            raise ValidationError("缺少 production_order_id。")
+
+        try:
+            po_id = int(raw_po_id)
+        except (ValueError, TypeError):
+            raise ValidationError("無效的 production_order_id。")
+
+        member = (
+            ProductionOrderMergeMember.objects.select_for_update()
+            .select_related("production_order")
+            .filter(group=group, production_order_id=po_id, is_active=True)
+            .first()
+        )
+        if not member:
+            raise ValidationError("該生產單不在目前的合併群組中。")
+
+        removed_order = member.production_order
+        member.is_active = False
+        member.save(update_fields=["is_active"])
+
+        remaining_members = list(
+            group.members.filter(is_active=True).select_related("production_order")
+        )
+        remaining_orders = [
+            m.production_order for m in remaining_members if m.production_order
+        ]
+
+        if len(remaining_orders) < 2:
+            for m in remaining_members:
+                m.is_active = False
+                m.save(update_fields=["is_active"])
+            group.is_active = False
+            group.save(update_fields=["is_active"])
+
+            audit_targets = [removed_order] + remaining_orders
+            self.record_merge_audit(
+                user,
+                group,
+                [o for o in audit_targets if o],
+                "DISSOLVE",
+                extra_note=f"移除 {removed_order.order_number if removed_order else po_id} 後剩餘不足 2 單",
+            )
+            return Response(
+                {"message": "已移除成員，剩餘不足 2 單故群組已解散", "dissolved": True},
+                status=status.HTTP_200_OK,
+            )
+
+        if removed_order:
+            self.record_merge_audit(user, group, [removed_order], "REMOVE_MEMBER")
+
+        refreshed = self.get_queryset().filter(pk=group.pk).first() or group
+        return Response(
+            ProductionOrderMergeGroupSerializer(refreshed).data,
+            status=status.HTTP_200_OK,
+        )
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        """解散合併群組（停用所有成員關聯與群組主檔，並寫入 Log）"""
+        user = self.get_valid_user()
+        group = ProductionOrderMergeGroup.objects.select_for_update().get(
+            pk=instance.pk
+        )
+
+        active_members = list(
+            group.members.select_for_update()
+            .filter(is_active=True)
+            .select_related("production_order")
+        )
+        orders = [m.production_order for m in active_members if m.production_order]
+
+        for m in active_members:
+            m.is_active = False
+            m.save(update_fields=["is_active"])
+
+        group.is_active = False
+        group.save(update_fields=["is_active"])
+
+        self.record_merge_audit(user, group, orders, "DISSOLVE")

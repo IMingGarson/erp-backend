@@ -35,6 +35,8 @@ from .models import (
     PaymentWriteOff,
     ProductionLog,
     ProductionOrder,
+    ProductionOrderMergeGroup,
+    ProductionOrderMergeMember,
     ProductPackageOrderRelation,
     ProductProfile,
     PurchaseInvoice,
@@ -1369,6 +1371,7 @@ class ProductionOrderSerializer(serializers.ModelSerializer):
     remaining_qty = serializers.DecimalField(
         max_digits=15, decimal_places=4, read_only=True
     )
+    merge_group_id = serializers.SerializerMethodField(read_only=True)
     active_nutrition_snapshot = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
@@ -1398,7 +1401,16 @@ class ProductionOrderSerializer(serializers.ModelSerializer):
             "qc_passed",
             "is_in_house",
             "active_nutrition_snapshot",
+            "merge_group_id",
         ]
+
+    def get_merge_group_id(self, obj):
+        membership = (
+            obj.merge_memberships.filter(is_active=True, group__is_active=True)
+            .only("group_id")
+            .first()
+        )
+        return membership.group_id if membership else None
 
     def get_creator_name(self, obj):
         if obj.created_by:
@@ -1450,6 +1462,91 @@ class ProductionOrderSerializer(serializers.ModelSerializer):
             "ingredients_text": active_snap.ingredients_text,
             "label_info": active_snap.label_info or {},
         }
+
+
+class ProductionOrderMergeMemberSerializer(serializers.ModelSerializer):
+    order_number = serializers.CharField(
+        source="production_order.order_number", read_only=True
+    )
+    product_id = serializers.IntegerField(
+        source="production_order.product_id", read_only=True
+    )
+    product_name = serializers.CharField(
+        source="production_order.product.name", read_only=True
+    )
+    target_qty = serializers.DecimalField(
+        source="production_order.target_qty",
+        max_digits=15,
+        decimal_places=4,
+        read_only=True,
+    )
+
+    class Meta:
+        model = ProductionOrderMergeMember
+        fields = [
+            "id",
+            "group",
+            "production_order",
+            "order_number",
+            "product_id",
+            "product_name",
+            "target_qty",
+            "is_active",
+            "created_at",
+        ]
+        read_only_fields = ["id", "group", "created_at"]
+
+
+class ProductionOrderMergeGroupSerializer(serializers.ModelSerializer):
+    members = serializers.SerializerMethodField(read_only=True)
+    production_order_ids = serializers.PrimaryKeyRelatedField(
+        queryset=ProductionOrder.objects.filter(is_active=True),
+        many=True,
+        write_only=True,
+        required=True,
+    )
+
+    class Meta:
+        model = ProductionOrderMergeGroup
+        fields = [
+            "id",
+            "is_active",
+            "created_at",
+            "members",
+            "production_order_ids",
+        ]
+        read_only_fields = ["id", "created_at"]
+
+    def get_members(self, obj):
+        active_members = obj.members.filter(is_active=True).select_related(
+            "production_order", "production_order__product"
+        )
+        return ProductionOrderMergeMemberSerializer(active_members, many=True).data
+
+    def validate_production_order_ids(self, orders):
+        if len(orders) < 2:
+            raise serializers.ValidationError("併單至少需要選擇兩張生產單。")
+        product_ids = {o.product_id for o in orders}
+        if len(product_ids) > 1:
+            raise serializers.ValidationError("併單只能選擇相同產品的生產單。")
+        for o in orders:
+            if o.product.type != "PRODUCT":
+                raise serializers.ValidationError(
+                    f"生產單 {o.order_number} 的產品類型不是 PRODUCT，無法併單。"
+                )
+        return orders
+
+    @transaction.atomic
+    def create(self, validated_data):
+        orders = validated_data.pop("production_order_ids", [])
+        group = ProductionOrderMergeGroup.objects.create(**validated_data)
+        ProductionOrderMergeMember.objects.bulk_create(
+            [
+                ProductionOrderMergeMember(group=group, production_order=order)
+                for order in orders
+            ]
+        )
+        return group
 
 
 class VendorSerializer(serializers.ModelSerializer):
