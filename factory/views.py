@@ -441,52 +441,6 @@ class ProductionOrderViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
             .prefetch_related(active_snapshots_prefetch)
         )
 
-    def _extract_batch_usage_map(self, materials_info):
-        """將 materials_info 彙整成 { (batch_id_or_num, material_code): Decimal(used) }"""
-        usage_map = {}
-        if not isinstance(materials_info, list):
-            return usage_map
-
-        for mat in materials_info:
-            if not isinstance(mat, dict):
-                continue
-            mat_code = str(mat.get("code") or "").strip()
-            for b in mat.get("batches") or []:
-                if not isinstance(b, dict):
-                    continue
-                used_raw = b.get("used", "")
-                if used_raw in [None, ""]:
-                    continue
-                try:
-                    used_qty = Decimal(str(used_raw))
-                except (InvalidOperation, ValueError, TypeError):
-                    continue
-                if used_qty <= 0:
-                    continue
-
-                b_id = b.get("id")
-                b_num = str(b.get("batch_number") or "").strip()
-                key = (f"id:{b_id}" if b_id else f"num:{b_num}", mat_code)
-                if key[0] in {"id:None", "num:"}:
-                    continue
-                usage_map[key] = usage_map.get(key, Decimal("0.0000")) + used_qty
-        return usage_map
-
-    def _lock_batch_inventory(self, batch_key, mat_code):
-        key_kind, key_val = batch_key
-        if key_kind == "id":
-            return (
-                BatchInventory.objects.select_for_update()
-                .filter(id=int(key_val), is_active=True)
-                .first()
-            )
-        qs = BatchInventory.objects.select_for_update().filter(
-            batch_number=key_val, is_active=True
-        )
-        if mat_code:
-            qs = qs.filter(material__code=mat_code)
-        return qs.first()
-
     @action(detail=False, methods=["post"], url_path="merge")
     @transaction.atomic
     def merge_orders(self, request):
@@ -573,163 +527,6 @@ class ProductionOrderViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
         return Response(
             ProductionOrderMergeGroupSerializer(group).data,
             status=status.HTTP_201_CREATED,
-        )
-
-    @transaction.atomic
-    def perform_update(self, serializer):
-        user = self.get_valid_user()
-        instance = ProductionOrder.objects.select_for_update().get(
-            pk=serializer.instance.pk
-        )
-        old_materials = instance.materials_info or []
-        old_target_qty = instance.target_qty or Decimal("0.0000")
-
-        super().perform_update(serializer)
-        updated = serializer.instance
-
-        new_materials = updated.materials_info or []
-        new_target_qty = updated.target_qty or Decimal("0.0000")
-
-        # 1. 依 materials_info 批號用量 diff 調整原料庫存
-        old_usage = self._extract_batch_usage_map(old_materials)
-        new_usage = self._extract_batch_usage_map(new_materials)
-        all_keys = set(old_usage.keys()) | set(new_usage.keys())
-
-        for key in all_keys:
-            _, mat_code = key
-            delta = new_usage.get(key, Decimal("0.0000")) - old_usage.get(
-                key, Decimal("0.0000")
-            )
-            if delta == 0:
-                continue
-
-            batch_inv = self._lock_batch_inventory(key, mat_code)
-            if not batch_inv:
-                raise ValidationError(
-                    f"找不到批號庫存（物料：{mat_code}），無法更新用量。"
-                )
-
-            if delta > 0:
-                if batch_inv.remaining_qty < delta:
-                    raise ValidationError(
-                        f"批號 {batch_inv.batch_number} 庫存不足（剩餘 {batch_inv.remaining_qty}，需補扣 {delta}）。"
-                    )
-                batch_inv.remaining_qty -= delta
-            else:
-                batch_inv.remaining_qty += abs(delta)
-
-            batch_inv.save(update_fields=["remaining_qty"])
-
-        # 2. 若預計產量變動，同步該單產生的成品／半成品批號庫存
-        qty_delta = new_target_qty - old_target_qty
-        if qty_delta != 0 and updated.order_number:
-            prod_batch = (
-                BatchInventory.objects.select_for_update()
-                .filter(
-                    material=updated.product,
-                    batch_number=updated.order_number,
-                    is_active=True,
-                )
-                .first()
-            )
-            if prod_batch:
-                next_remaining = prod_batch.remaining_qty + qty_delta
-                if next_remaining < 0:
-                    raise ValidationError(
-                        f"批號 {prod_batch.batch_number} 已被出貨消耗，無法將產量縮減至 {new_target_qty}。"
-                    )
-                prod_batch.original_qty = max(
-                    prod_batch.original_qty + qty_delta, Decimal("0.0000")
-                )
-                prod_batch.remaining_qty = next_remaining
-                prod_batch.save(update_fields=["original_qty", "remaining_qty"])
-
-    @transaction.atomic
-    def perform_destroy(self, instance):
-        user = self.get_valid_user()
-        full_username = f"{user.last_name}{user.first_name}".strip() or user.username
-
-        root_order = ProductionOrder.objects.select_for_update().get(pk=instance.pk)
-        child_orders = list(
-            ProductionOrder.objects.select_for_update().filter(
-                parent_id=root_order.order_number, is_active=True
-            )
-        )
-        target_orders = [root_order] + child_orders
-
-        # 1. 若已有啟用中的銷貨單，禁止刪除
-        for po in target_orders:
-            if po.delivery_notes.filter(is_active=True).exists():
-                raise ValidationError(
-                    f"生產單 {po.order_number} 已有啟用中的銷貨單，請先作廢銷貨單再刪除。"
-                )
-
-        # 2. 回沖原料批號庫存
-        for po in target_orders:
-            usage_map = self._extract_batch_usage_map(po.materials_info)
-            for key, used_qty in usage_map.items():
-                _, mat_code = key
-                batch_inv = self._lock_batch_inventory(key, mat_code)
-                if batch_inv:
-                    batch_inv.remaining_qty += used_qty
-                    batch_inv.save(update_fields=["remaining_qty"])
-
-        # 3. 回收該單產生的成品／半成品批號庫存
-        for po in target_orders:
-            if not po.order_number:
-                continue
-            produced_batch = (
-                BatchInventory.objects.select_for_update()
-                .filter(
-                    material=po.product,
-                    batch_number=po.order_number,
-                    is_active=True,
-                )
-                .first()
-            )
-            if produced_batch:
-                consumed_qty = (
-                    produced_batch.original_qty - produced_batch.remaining_qty
-                )
-                if consumed_qty > 0:
-                    raise ValidationError(
-                        f"批號 {produced_batch.batch_number} 已有 {consumed_qty} 庫存被下游使用，無法刪除生產單。"
-                    )
-                produced_batch.remaining_qty = Decimal("0.0000")
-                produced_batch.is_active = False
-                produced_batch.save(update_fields=["remaining_qty", "is_active"])
-
-        # 4. 軟刪生產單與子單
-        for po in target_orders:
-            po.is_active = False
-            po.save(update_fields=["is_active"])
-
-        # 5. 更新合併群組 relation：停用該單成員；若群組剩餘有效成員 < 2 則停用群組
-        affected_group_ids = list(
-            ProductionOrderMergeMember.objects.filter(
-                production_order_id__in=[o.id for o in target_orders],
-                is_active=True,
-            ).values_list("group_id", flat=True)
-        )
-        if affected_group_ids:
-            ProductionOrderMergeMember.objects.filter(
-                production_order_id__in=[o.id for o in target_orders],
-                is_active=True,
-            ).update(is_active=False)
-
-            for g_id in set(affected_group_ids):
-                remaining_count = ProductionOrderMergeMember.objects.filter(
-                    group_id=g_id, is_active=True
-                ).count()
-                if remaining_count < 2:
-                    ProductionOrderMergeGroup.objects.filter(pk=g_id).update(
-                        is_active=False
-                    )
-
-        self._record_db_log(
-            root_order,
-            user,
-            f"{full_username} 刪除了生產單 #{root_order.order_number}（含 {len(child_orders)} 張子單）並回沖批號庫存",
         )
 
     @action(detail=False, methods=["get"], url_path="progress_report")
@@ -993,6 +790,12 @@ class ProductionOrderViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
                 | models.Q(product__code__icontains=search_keyword)
             )
 
+        is_in_house = request.query_params.get("is_in_house")
+        if is_in_house == "true":
+            queryset = queryset.filter(is_in_house=True)
+        elif is_in_house == "false":
+            queryset = queryset.filter(is_in_house=False)
+
         product_keyword = request.query_params.get("product")
         if product_keyword:
             queryset = queryset.filter(
@@ -1072,6 +875,473 @@ class ProductionOrderViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
             ).data
 
         return Response(data)
+
+    @action(detail=False, methods=["post"], url_path="create_in_house")
+    @transaction.atomic
+    def create_in_house(self, request):
+        """廠內自製建單（參考 convert_to_production，不走 MRP、不建母單成品 BatchInventory）"""
+        user = self.get_valid_user()
+        product_id = request.data.get("product_id")
+        target_qty_raw = request.data.get("target_qty")
+        order_number = str(request.data.get("batch_number") or "").strip()
+        materials_info = request.data.get("materials_info") or []
+        note = str(request.data.get("note") or "廠內預存成品庫存").strip()
+        spec = str(request.data.get("spec") or "").strip()
+        sales_unit = str(request.data.get("sales_unit") or "").strip()
+
+        if not product_id or not order_number:
+            raise ValidationError("請提供成品 product_id 與生產單號 batch_number。")
+
+        try:
+            target_qty = Decimal(str(target_qty_raw))
+        except (InvalidOperation, ValueError, TypeError):
+            raise ValidationError("預計製作數量格式錯誤。")
+        if target_qty <= 0:
+            raise ValidationError("製作數量必須大於 0。")
+
+        product = Material.objects.filter(
+            id=product_id, type="PRODUCT", is_active=True
+        ).first()
+        if not product:
+            raise ValidationError("找不到啟用中的成品物料。")
+
+        if ProductionOrder.objects.filter(order_number=order_number).exists():
+            raise ValidationError(f"生產單號「{order_number}」已存在。")
+
+        if not isinstance(materials_info, list):
+            raise ValidationError("materials_info 必須是陣列格式。")
+
+        # 1. 參考 convert_to_production：先驗證批號與庫存（略過 SEMI）
+        deduction_plan = []
+        for material_item in materials_info:
+            if not isinstance(material_item, dict):
+                continue
+            mat_type = str(material_item.get("type") or "").upper()
+            mat_name = material_item.get("materialName") or "未知物料"
+            if mat_type == "SEMI":
+                continue
+
+            try:
+                required_qty = Decimal(str(material_item.get("requiredQty") or "0"))
+            except (InvalidOperation, ValueError, TypeError):
+                raise ValidationError(f"物料 {mat_name} 需求數量格式錯誤。")
+
+            batches_list = material_item.get("batches") or []
+            total_used_for_mat = Decimal(0)
+            selected_batch_count = 0
+
+            for batch in batches_list:
+                used_raw = batch.get("used", "")
+                if used_raw in [None, ""]:
+                    continue
+                try:
+                    used_qty = Decimal(str(used_raw))
+                except (InvalidOperation, ValueError, TypeError):
+                    raise ValidationError(
+                        f"批次 {batch.get('batch_number') or '未知批號'} 使用量格式錯誤。"
+                    )
+                if used_qty < 0:
+                    raise ValidationError(
+                        f"批次 {batch.get('batch_number') or '未知批號'} 使用量不得為負數。"
+                    )
+                if used_qty == 0:
+                    continue
+
+                batch_id = batch.get("id")
+                if not batch_id:
+                    raise ValidationError(
+                        f"物料 {mat_name} 尚未選擇有效的批號庫存，無法建立生產單。"
+                    )
+                try:
+                    inventory = BatchInventory.objects.select_for_update().get(
+                        id=batch_id, is_active=True
+                    )
+                except BatchInventory.DoesNotExist:
+                    raise ValidationError(
+                        f"找不到啟用中的批次庫存 ID: {batch_id}（物料: {mat_name}）。"
+                    )
+                if inventory.remaining_qty < used_qty:
+                    raise ValidationError(
+                        f"庫存不足！物料 {mat_name} 批次 {inventory.batch_number} 剩餘 {inventory.remaining_qty}，需扣除 {used_qty}。"
+                    )
+
+                selected_batch_count += 1
+                total_used_for_mat += used_qty
+                deduction_plan.append((inventory, used_qty))
+
+            if required_qty > 0 and (
+                selected_batch_count == 0
+                or total_used_for_mat + Decimal("0.0001") < required_qty
+            ):
+                raise ValidationError(
+                    f"物料 {mat_name} 批號未選齊或庫存不足（需求 {required_qty}，已分配 {total_used_for_mat}）。"
+                )
+
+        # 2. 驗證通過後才實際扣庫
+        for inventory, used_qty in deduction_plan:
+            inventory.remaining_qty -= used_qty
+            inventory.save(update_fields=["remaining_qty"])
+
+        def _generate_qc_metrics(mat):
+            standards = getattr(mat, "qc_standards", []) or []
+            return [
+                {
+                    **dict(std),
+                    "actual_value_num": None,
+                    "actual_value_text": None,
+                    "is_passed": None,
+                    "remark": "",
+                }
+                for std in standards
+            ]
+
+        def _smart_sort_key(item):
+            seq_str = str(item.get("sequence_num") or "").strip()
+            req_qty = float(item.get("requiredQty") or 0)
+            return (0, seq_str, -req_qty) if seq_str else (1, "", -req_qty)
+
+        sorted_materials = sorted(
+            [m for m in materials_info if isinstance(m, dict)],
+            key=_smart_sort_key,
+        )
+
+        vendor_info = {
+            "code": "IN_HOUSE",
+            "name": "廠內自製預存",
+            "logistics": "廠內備庫",
+            "notes": note,
+            "spec": spec or getattr(product, "spec", "") or "",
+            "sales_unit": sales_unit or getattr(product, "unit", "KG"),
+        }
+
+        po = ProductionOrder.objects.create(
+            order_number=order_number,
+            product=product,
+            target_qty=target_qty,
+            materials_info=sorted_materials,
+            vendor_info=vendor_info,
+            qc_metrics=_generate_qc_metrics(product),
+            is_in_house=True,
+            created_by=user,
+        )
+
+        full_username = self._format_user_name(user)
+        self._record_db_log(
+            po,
+            user,
+            f"{full_username} 建立了廠內生產單 #{order_number}（數量 {target_qty}）並扣除批號庫存",
+        )
+
+        return Response(
+            ProductionOrderSerializer(po).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    def _extract_batch_usage_map(self, materials_info):
+        """將 materials_info 彙整成 {(batch_id, batch_number, mat_code): Decimal(used)}"""
+        usage_map = {}
+        if not isinstance(materials_info, list):
+            return usage_map
+
+        for mat in materials_info:
+            if not isinstance(mat, dict) or mat.get("type") in {
+                "CHILD_PRODUCT",
+                "PACKAGING",
+            }:
+                continue
+            mat_code = str(mat.get("code") or "").strip()
+            for b in mat.get("batches") or []:
+                if not isinstance(b, dict):
+                    continue
+                used_raw = b.get("used", "")
+                if used_raw in [None, ""]:
+                    continue
+                try:
+                    used_qty = Decimal(str(used_raw))
+                except (InvalidOperation, ValueError, TypeError):
+                    continue
+                if used_qty <= 0:
+                    continue
+
+                b_id = b.get("id")
+                b_num = str(b.get("batch_number") or "").strip()
+                if not b_id and not b_num:
+                    continue
+
+                key = (b_id, b_num, mat_code)
+                usage_map[key] = usage_map.get(key, Decimal("0.0000")) + used_qty
+        return usage_map
+
+    def _extract_effective_usage_map(self, materials_info):
+        """回傳 {(batch_id, batch_number, mat_code): Decimal(effective_used)}；有 actual_used 以 actual_used 為準"""
+        usage_map = {}
+        if not isinstance(materials_info, list):
+            return usage_map
+
+        for mat in materials_info:
+            if not isinstance(mat, dict) or mat.get("type") in {
+                "CHILD_PRODUCT",
+                "PACKAGING",
+            }:
+                continue
+            mat_code = str(mat.get("code") or "").strip()
+            for b in mat.get("batches") or []:
+                if not isinstance(b, dict):
+                    continue
+                used_raw = b.get("used", "")
+                actual_raw = b.get("actual_used", "")
+                loss_raw = b.get("loss_qty", "")
+
+                try:
+                    req_used = (
+                        Decimal(str(used_raw))
+                        if used_raw not in [None, ""]
+                        else Decimal(0)
+                    )
+                except (InvalidOperation, ValueError, TypeError):
+                    req_used = Decimal(0)
+
+                try:
+                    loss_val = (
+                        Decimal(str(loss_raw))
+                        if loss_raw not in [None, ""]
+                        else Decimal(0)
+                    )
+                except (InvalidOperation, ValueError, TypeError):
+                    loss_val = Decimal(0)
+
+                has_actual = actual_raw not in [None, ""]
+                if has_actual:
+                    try:
+                        actual_used = Decimal(str(actual_raw))
+                    except (InvalidOperation, ValueError, TypeError):
+                        continue
+                    if loss_val > 0 and abs(
+                        actual_used - (req_used + loss_val)
+                    ) > Decimal("0.0001"):
+                        raise ValidationError(
+                            f"物料 {mat.get('materialName') or mat_code} 批號 {b.get('batch_number') or ''} 實際用量 ({actual_used}) 須等於配方用量加耗損量 ({req_used + loss_val})。"
+                        )
+                    eff_used = actual_used
+                else:
+                    if loss_val > 0:
+                        raise ValidationError(
+                            f"物料 {mat.get('materialName') or mat_code} 批號 {b.get('batch_number') or ''} 已輸入耗損量，必須同時輸入實際用量。"
+                        )
+                    eff_used = req_used
+
+                if eff_used <= 0:
+                    continue
+
+                b_id = b.get("id")
+                b_num = str(b.get("batch_number") or "").strip()
+                if not b_id and not b_num:
+                    continue
+
+                key = (b_id, b_num, mat_code)
+                usage_map[key] = usage_map.get(key, Decimal("0.0000")) + eff_used
+        return usage_map
+
+    def _lock_batch_inventory(self, batch_id=None, batch_number=None, mat_code=None):
+        qs = BatchInventory.objects.select_for_update()
+        if batch_id is not None and str(batch_id).isdigit():
+            batch = qs.filter(id=int(batch_id)).first()
+            if batch:
+                return batch
+        if batch_number:
+            num = str(batch_number).strip()
+            if mat_code:
+                batch = qs.filter(batch_number=num, material__code=mat_code).first()
+                if batch:
+                    return batch
+            batch = qs.filter(batch_number=num).first()
+            if batch:
+                return batch
+        return None
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        instance = ProductionOrder.objects.select_for_update().get(
+            pk=serializer.instance.pk
+        )
+        old_materials = instance.materials_info or []
+        old_target_qty = instance.target_qty or Decimal("0.0000")
+
+        req_completed = serializer.validated_data.get(
+            "is_completed", instance.is_completed
+        )
+        req_completed_date = serializer.validated_data.get(
+            "completed_date", instance.completed_date
+        )
+        req_actual_qty = serializer.validated_data.get(
+            "actual_qty", instance.actual_qty
+        )
+
+        if req_completed:
+            if req_actual_qty is None or Decimal(str(req_actual_qty)) <= 0:
+                raise ValidationError(
+                    "標記為「製造完成」時，必須填寫大於 0 的最終實際產量。"
+                )
+            if not req_completed_date:
+                serializer.validated_data["completed_date"] = timezone.localdate()
+
+        # 先驗證新資料（耗損 / 實際用量算數與必填）
+        incoming_materials = serializer.validated_data.get(
+            "materials_info", old_materials
+        )
+        old_effective = self._extract_effective_usage_map(old_materials)
+        new_effective = self._extract_effective_usage_map(incoming_materials)
+
+        super().perform_update(serializer)
+        updated = serializer.instance
+        new_target_qty = updated.target_qty or Decimal("0.0000")
+
+        # 1A. Rollback：先將舊單據的有效用量加回對應批號
+        for key, old_eff in old_effective.items():
+            if old_eff <= 0:
+                continue
+            b_id, b_num, mat_code = key
+            batch_inv = self._lock_batch_inventory(
+                batch_id=b_id, batch_number=b_num, mat_code=mat_code
+            )
+            if batch_inv:
+                batch_inv.remaining_qty = min(
+                    batch_inv.original_qty, batch_inv.remaining_qty + old_eff
+                )
+                batch_inv.save(update_fields=["remaining_qty"])
+
+        # 1B. Apply：再依新單據的有效用量扣回對應批號（最低到 0）
+        for key, new_eff in new_effective.items():
+            if new_eff <= 0:
+                continue
+            b_id, b_num, mat_code = key
+            batch_inv = self._lock_batch_inventory(
+                batch_id=b_id, batch_number=b_num, mat_code=mat_code
+            )
+            if not batch_inv:
+                raise ValidationError(
+                    f"找不到批號庫存（批號：{b_num or b_id}），無法更新用量。"
+                )
+            batch_inv.remaining_qty = max(
+                Decimal("0.0000"), batch_inv.remaining_qty - new_eff
+            )
+            batch_inv.save(update_fields=["remaining_qty"])
+
+        # 2. 若預計產量變動，同步該單產生的成品／半成品批號庫存
+        qty_delta = new_target_qty - old_target_qty
+        if qty_delta != 0 and updated.order_number:
+            prod_batch = (
+                BatchInventory.objects.select_for_update()
+                .filter(
+                    material=updated.product,
+                    batch_number=updated.order_number,
+                    is_active=True,
+                )
+                .first()
+            )
+            if prod_batch:
+                next_remaining = prod_batch.remaining_qty + qty_delta
+                if next_remaining < 0:
+                    raise ValidationError(
+                        f"批號 {prod_batch.batch_number} 已被出貨消耗，無法將產量縮減至 {new_target_qty}。"
+                    )
+                prod_batch.original_qty = max(
+                    prod_batch.original_qty + qty_delta, Decimal("0.0000")
+                )
+                prod_batch.remaining_qty = next_remaining
+                prod_batch.save(update_fields=["original_qty", "remaining_qty"])
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        user = self.get_valid_user()
+        full_username = f"{user.last_name}{user.first_name}".strip() or user.username
+
+        root_order = ProductionOrder.objects.select_for_update().get(pk=instance.pk)
+        child_orders = list(
+            ProductionOrder.objects.select_for_update().filter(
+                parent_id=root_order.order_number, is_active=True
+            )
+        )
+        target_orders = [root_order] + child_orders
+
+        # 1. 若已有啟用中的銷貨單，禁止刪除
+        for po in target_orders:
+            if po.delivery_notes.filter(is_active=True).exists():
+                raise ValidationError(
+                    f"生產單 {po.order_number} 已有啟用中的銷貨單，請先作廢銷貨單再刪除。"
+                )
+
+        # 2. 回沖原料批號庫存
+        for po in target_orders:
+            usage_map = self._extract_batch_usage_map(po.materials_info)
+            for key, used_qty in usage_map.items():
+                b_id, b_num, mat_code = key
+                batch_inv = self._lock_batch_inventory(
+                    batch_id=b_id, batch_number=b_num, mat_code=mat_code
+                )
+                if batch_inv:
+                    batch_inv.remaining_qty = min(
+                        batch_inv.original_qty, batch_inv.remaining_qty + used_qty
+                    )
+                    batch_inv.save(update_fields=["remaining_qty"])
+
+        # 3. 回收該單產生的成品／半成品批號庫存
+        for po in target_orders:
+            if not po.order_number:
+                continue
+            produced_batch = (
+                BatchInventory.objects.select_for_update()
+                .filter(
+                    material=po.product,
+                    batch_number=po.order_number,
+                    is_active=True,
+                )
+                .first()
+            )
+            if produced_batch:
+                consumed_qty = (
+                    produced_batch.original_qty - produced_batch.remaining_qty
+                )
+                if consumed_qty > 0:
+                    raise ValidationError(
+                        f"批號 {produced_batch.batch_number} 已有 {consumed_qty} 庫存被下游使用，無法刪除生產單。"
+                    )
+                produced_batch.remaining_qty = Decimal("0.0000")
+                produced_batch.is_active = False
+                produced_batch.save(update_fields=["remaining_qty", "is_active"])
+
+        # 4. 軟刪生產單與子單
+        for po in target_orders:
+            po.is_active = False
+            po.save(update_fields=["is_active"])
+
+        # 5. 更新合併群組 relation：停用該單成員；若群組剩餘有效成員 < 2 則停用群組
+        affected_group_ids = list(
+            ProductionOrderMergeMember.objects.filter(
+                production_order_id__in=[o.id for o in target_orders],
+                is_active=True,
+            ).values_list("group_id", flat=True)
+        )
+        if affected_group_ids:
+            ProductionOrderMergeMember.objects.filter(
+                production_order_id__in=[o.id for o in target_orders],
+                is_active=True,
+            ).update(is_active=False)
+
+            for g_id in set(affected_group_ids):
+                remaining_count = ProductionOrderMergeMember.objects.filter(
+                    group_id=g_id, is_active=True
+                ).count()
+                if remaining_count < 2:
+                    ProductionOrderMergeGroup.objects.filter(pk=g_id).update(
+                        is_active=False
+                    )
+
+        self._record_db_log(
+            root_order,
+            user,
+            f"{full_username} 刪除了生產單 #{root_order.order_number}（含 {len(child_orders)} 張子單）並回沖批號庫存",
+        )
 
 
 class MaterialRequirementPlanViewSet(CRUDAuditMixin, viewsets.ModelViewSet):

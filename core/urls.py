@@ -30,6 +30,7 @@ from factory.views import (
     NutritionSnapshotViewSet,
     PackageOrderViewSet,
     PaymentRecordViewSet,
+    ProductionOrderMergeGroupViewSet,
     ProductionOrderViewSet,
     ProductPackageOrderRelationViewSet,
     ProductProfileViewSet,
@@ -88,6 +89,11 @@ router.register(
 )
 router.register(
     r"shortage_lists", MaterialShortageListViewSet, basename="shortage-lists"
+)
+router.register(
+    r"production_order_merge_groups",
+    ProductionOrderMergeGroupViewSet,
+    basename="production-order-merge-group",
 )
 urlpatterns = [
     path("admin/", admin.site.urls),
