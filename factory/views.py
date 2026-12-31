@@ -32,6 +32,8 @@ from .models import (
     BatchInventoryLog,
     BatchQCRecord,
     BOMLog,
+    CompanyBankAccount,
+    CompanyBankAccountLog,
     CustomerOrder,
     CustomerOrderLog,
     CustomerQuotation,
@@ -82,6 +84,8 @@ from .serializers import (
     BatchQCRecordSerializer,
     BOMMaterialDropdownSerializer,
     BOMSerializer,
+    CompanyBankAccountSerializer,
+    CompanyBankAccountWriteSerializer,
     CustomerOrderSerializer,
     CustomerQuotationSerializer,
     DeliveryNoteSerializer,
@@ -125,6 +129,7 @@ class CRUDAuditMixin:
         NutritionSnapshot: (NutritionSnapshotLog, "snapshot"),
         ProductPackageOrderRelation: (ProductPackageOrderRelationLog, "relation"),
         PurchaseInvoice: (PurchaseInvoiceLog, "invoice"),
+        CompanyBankAccount: (CompanyBankAccountLog, "bank_account"),
     }
 
     def _format_user_name(self, user):
@@ -241,6 +246,12 @@ class CRUDAuditMixin:
         elif model_name == "PurchaseInvoice":
             action_detail = f"{full_username} 建立了進貨發票 {instance.invoice_number}"
 
+        elif model_name == "CompanyBankAccount":
+            action_detail = (
+                f"{full_username} 建立了公司銀行帳戶 "
+                f"{instance.bank_name} ({instance.bank_code}-{instance.branch_code}) "
+                f"{instance.account_number}"
+            )
         else:
             action_detail = f"{full_username} 建立了此筆資料 (ID: {instance.pk})"
 
@@ -376,6 +387,23 @@ class CRUDAuditMixin:
             instance.save(update_fields=["is_active"])
             action_detail = (
                 f"{full_username} 刪除/作廢了進貨發票 {instance.invoice_number}"
+            )
+        elif model_name == "MiscTransactionRecord":
+            instance.is_active = False
+            instance.save(update_fields=["is_active"])
+            action_detail = f"{full_username} 刪除雜項 {instance.id}"
+
+        elif model_name == "CompanyBankAccount":
+            instance.is_active = False
+            update_fields = ["is_active"]
+            if instance.is_default:
+                instance.is_default = False
+                update_fields.append("is_default")
+            instance.save(update_fields=update_fields)
+            action_detail = (
+                f"{full_username} 停用了公司銀行帳戶 "
+                f"{instance.bank_name} ({instance.bank_code}-{instance.branch_code}) "
+                f"{instance.account_number}"
             )
 
         else:
@@ -5647,3 +5675,89 @@ class ProductionOrderMergeGroupViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
         group.save(update_fields=["is_active"])
 
         self.record_merge_audit(user, group, orders, "DISSOLVE")
+
+
+class CompanyBankAccountViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
+    """公司銀行帳戶 CRUD ViewSet"""
+
+    queryset = CompanyBankAccount.objects.filter(is_active=True).order_by(
+        "-is_default", "-id"
+    )
+    serializer_class = CompanyBankAccountSerializer
+
+    def get_permissions(self):
+        return [IsAuthenticated()]
+
+    def get_serializer_class(self):
+        if self.action in {"create", "update", "partial_update"}:
+            return CompanyBankAccountWriteSerializer
+        return CompanyBankAccountSerializer
+
+    def get_queryset(self):
+        include_inactive = str(
+            self.request.query_params.get("include_inactive") or ""
+        ).lower() in {"true", "1", "yes"}
+        base_qs = (
+            CompanyBankAccount.objects.all()
+            if include_inactive
+            else CompanyBankAccount.objects.filter(is_active=True)
+        )
+        return base_qs.select_related("created_by").order_by("-is_default", "-id")
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        user = self.get_valid_user()
+        full_username = self._format_user_name(user)
+
+        if serializer.validated_data.get("is_default"):
+            CompanyBankAccount.objects.select_for_update().filter(
+                is_active=True, is_default=True
+            ).update(is_default=False)
+
+        instance = serializer.save(created_by=user)
+        self._record_db_log(
+            instance,
+            user,
+            (
+                f"{full_username} 建立了公司銀行帳戶 "
+                f"{instance.bank_name} ({instance.bank_code}-{instance.branch_code}) "
+                f"{instance.account_number}"
+            ),
+        )
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        old_instance = CompanyBankAccount.objects.select_for_update().get(
+            pk=serializer.instance.pk
+        )
+        serializer.instance = old_instance
+
+        if serializer.validated_data.get("is_default"):
+            CompanyBankAccount.objects.select_for_update().filter(
+                is_active=True, is_default=True
+            ).exclude(pk=old_instance.pk).update(is_default=False)
+
+        super().perform_update(serializer)
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        user = self.get_valid_user()
+        full_username = self._format_user_name(user)
+
+        target = CompanyBankAccount.objects.select_for_update().get(pk=instance.pk)
+        update_fields = ["is_active"]
+        target.is_active = False
+        if target.is_default:
+            target.is_default = False
+            update_fields.append("is_default")
+        target.save(update_fields=update_fields)
+
+        self._record_db_log(
+            target,
+            user,
+            (
+                f"{full_username} 停用了公司銀行帳戶 "
+                f"{target.bank_name} ({target.bank_code}-{target.branch_code}) "
+                f"{target.account_number}"
+            ),
+        )

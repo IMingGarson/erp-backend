@@ -2757,3 +2757,93 @@ class MaterialShortageListSerializer(serializers.ModelSerializer):
                     existing_item.save(update_fields=["is_active"])
 
         return instance
+
+
+from .models import CompanyBankAccount
+
+
+class CompanyBankAccountSerializer(serializers.ModelSerializer):
+    creator_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = CompanyBankAccount
+        fields = [
+            "id",
+            "bank_code",
+            "branch_code",
+            "bank_name",
+            "branch_name",
+            "account_number",
+            "account_holder",
+            "is_default",
+            "note",
+            "is_active",
+            "created_by",
+            "creator_name",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "created_by", "created_at", "updated_at"]
+
+    def get_creator_name(self, obj):
+        if obj.created_by:
+            return (
+                f"{obj.created_by.last_name}{obj.created_by.first_name}".strip()
+                or obj.created_by.username
+            )
+        return "系統產生"
+
+
+class CompanyBankAccountWriteSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CompanyBankAccount
+        fields = [
+            "bank_code",
+            "branch_code",
+            "bank_name",
+            "branch_name",
+            "account_number",
+            "account_holder",
+            "is_default",
+            "note",
+            "is_active",
+        ]
+
+    def validate_bank_code(self, value):
+        cleaned = value.strip()
+        if not cleaned.isdigit():
+            raise serializers.ValidationError("銀行代號僅能包含數字。")
+        return cleaned
+
+    def validate_branch_code(self, value):
+        cleaned = value.strip()
+        if not cleaned.isdigit():
+            raise serializers.ValidationError("銀行分行代號僅能包含數字。")
+        return cleaned
+
+    def validate_account_number(self, value):
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError("銀行帳號不可為空白。")
+        return cleaned
+
+    @transaction.atomic
+    def create(self, validated_data):
+        if validated_data.get("is_default"):
+            CompanyBankAccount.objects.filter(is_active=True, is_default=True).update(
+                is_default=False
+            )
+
+        return CompanyBankAccount.objects.create(**validated_data)
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        if validated_data.get("is_default"):
+            CompanyBankAccount.objects.filter(is_active=True, is_default=True).exclude(
+                pk=instance.pk
+            ).update(is_default=False)
+
+        for attr, value in validated_data.items():
+            setattr(instance, attr, value)
+        instance.save()
+        return instance

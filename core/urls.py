@@ -17,6 +17,7 @@ from factory.views import (
     BatchInventoryViewSet,
     BatchQCRecordViewSet,
     BOMViewSet,
+    CompanyBankAccountViewSet,
     CustomerOrderViewSet,
     CustomerQuotationViewSet,
     DeliveryNoteViewSet,
@@ -94,6 +95,11 @@ router.register(
     r"production_order_merge_groups",
     ProductionOrderMergeGroupViewSet,
     basename="production-order-merge-group",
+)
+router.register(
+    r"company_bank_accounts",
+    CompanyBankAccountViewSet,
+    basename="company-bank-account",
 )
 urlpatterns = [
     path("admin/", admin.site.urls),

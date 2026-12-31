@@ -2520,3 +2520,41 @@ class ProductionOrderMergeGroupLog(models.Model):
 
     class Meta:
         db_table = "production_order_merge_group_logs"
+
+
+class CompanyBankAccount(models.Model):
+    id = models.AutoField(primary_key=True)
+    bank_code = models.CharField(max_length=10, verbose_name="銀行代號")
+    branch_code = models.CharField(max_length=10, verbose_name="銀行分行代號")
+    bank_name = models.CharField(max_length=100, verbose_name="銀行名稱")
+    branch_name = models.CharField(max_length=100, verbose_name="分行名稱")
+    account_number = models.CharField(max_length=50, verbose_name="銀行帳號")
+    account_holder = models.CharField(max_length=100, verbose_name="戶名")
+    is_default = models.BooleanField(default=False, verbose_name="是否為預設帳戶")
+    note = models.TextField(blank=True, null=True, verbose_name="備註")
+    is_active = models.BooleanField(default=True, verbose_name="是否啟用")
+    created_by = models.ForeignKey(
+        User, on_delete=models.DO_NOTHING, verbose_name="建立者"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "company_bank_accounts"
+        verbose_name = "公司銀行帳戶"
+
+    def __str__(self):
+        return f"{self.bank_name} ({self.bank_code}-{self.branch_code}) - {self.account_number}"
+
+
+class CompanyBankAccountLog(models.Model):
+    id = models.AutoField(primary_key=True)
+    bank_account = models.ForeignKey(
+        CompanyBankAccount, related_name="logs", on_delete=models.DO_NOTHING
+    )
+    user = models.ForeignKey(User, on_delete=models.DO_NOTHING)
+    action_detail = models.TextField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "company_bank_account_logs"
