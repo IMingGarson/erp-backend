@@ -1427,6 +1427,10 @@ class MaterialRequirementPlanViewSet(CRUDAuditMixin, viewsets.ModelViewSet):
             "phone": vendor_data.get("phone"),
             "notes": vendor_data.get("notes"),
             "code": vendor_data.get("code"),
+            "tax_id": vendor_data.get("tax_id"),
+            "changeover_fee": vendor_data.get("changeover_fee", 0),
+            "shipping_fee": vendor_data.get("shipping_fee", 0),
+            "package_order_note": (vendor_data.get("package_order_note") or "").strip(),
         }
 
         created_mrps = []

@@ -1558,6 +1558,8 @@ class VendorSerializer(serializers.ModelSerializer):
             "code",
             "tax_id",
             "should_impose_tax",
+            "needs_changeover_fee",
+            "needs_shipping_fee",
             "address",
             "phone",
             "contact_person",

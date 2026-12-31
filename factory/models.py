@@ -65,6 +65,10 @@ class Vendor(models.Model):
         blank=False,
     )
     should_impose_tax = models.BooleanField(default=True, verbose_name="是否課營業稅")
+    needs_changeover_fee = models.BooleanField(
+        default=False, verbose_name="是否需要換線處理費"
+    )
+    needs_shipping_fee = models.BooleanField(default=False, verbose_name="是否需要運費")
     tax_id = models.CharField(
         max_length=8, blank=True, null=True, verbose_name="統一編號"
     )
@@ -2128,6 +2132,7 @@ class PackageOrder(models.Model):
         verbose_name="產品規格",
         help_text="如: 1KG*25包/箱",
     )
+    note = models.TextField(blank=True, null=True, verbose_name="包裝單備註")
     sales_unit = models.CharField(
         max_length=10, blank=True, null=True, verbose_name="銷售單位"
     )
